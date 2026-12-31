@@ -937,11 +937,11 @@ http.createServer((req, res) => {
   }
 
   // ── Tags as Jellyfin libraries (jellyfin.js) ──────────────────────────────
-  // GET  /api/jellyfin → { ready, url, hasKey, linkDir, seenAs, tags: { <tag id>: { library, last } } }   (never the key itself)
-  // POST /api/jellyfin { config: { url, key, linkDir, seenAs } } | { test: true } | { make: <tag id> } | { remove: <tag id> }
+  // GET  /api/jellyfin → { ready, url, hasKey, places: [{ linkDir, seenAs }], tags: { <tag id>: { library, last } } }   (never the key itself)
+  // POST /api/jellyfin { config: { url, key, places } } | { test: true } | { make: <tag id> } | { remove: <tag id> }
   if (pathname === '/api/jellyfin') {
     const sendJson = (code, obj) => { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(b) }); res.end(b); };
-    const oops = e => sendJson(e && e.code ? 400 : 500, { error: (e && e.code) || 'UNKNOWN' });
+    const oops = e => sendJson(e && e.code ? 400 : 500, { error: (e && e.code) || 'UNKNOWN', place: e && e.place });
     if (req.method === 'GET') { try { return sendJson(200, jellyfin.status()); } catch (e) { return oops(e); } }
     if (req.method !== 'POST') { res.writeHead(405); res.end('Method not allowed'); return; }
     const origin = req.headers['origin'];

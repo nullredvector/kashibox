@@ -8,9 +8,10 @@ const path = require('path');
 const http = require('http');
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kashibox-jf-')));
+process.env.JELLYFIN_SETTLE_MS = '40';
 process.env.ARCHIVE_DIR = path.join(root, 'archive');
 const appdata = path.join(root, 'archive', 'data', '.appdata');
-const src = path.join(root, 'media'), links = path.join(root, 'links');
+const src = path.join(root, 'media'), links = path.join(root, 'links'), links2 = path.join(root, 'media', 'links2');
 fs.mkdirSync(appdata, { recursive: true }); fs.mkdirSync(src);
 const jellyfin = require('../jellyfin');
 const library = require('../library');
@@ -22,7 +23,7 @@ const setTag = (id, name, videoIds) => fs.writeFileSync(path.join(appdata, 'star
 const folder = () => { const d = fs.readdirSync(links).find(n => n.startsWith('tag-')); return d && path.join(links, d); };
 const files = () => (folder() ? fs.readdirSync(folder()).sort() : []);
 const code = c => e => e.code === c;
-let ids;
+let ids, shown = 1000;           // shown: how many videos Jellyfin says a library has
 
 test.before(async () => {
   server = http.createServer((req, res) => {
@@ -34,11 +35,14 @@ test.before(async () => {
       if (req.headers.authorization !== `MediaBrowser Token="${KEY}"`) return end(401);
       if (u.pathname === '/System/Info') return end(200, { Version: '12.4.0' });
       // Jellyfin sees `links` as /tags
-      if (u.pathname === '/Environment/ValidatePath') return end(!blind && d.Path.startsWith('/tags/') && fs.existsSync(links + d.Path.slice(5)) ? 204 : 404);
+      if (u.pathname === '/Environment/ValidatePath') return end(!blind && ((d.Path.startsWith('/tags/') && fs.existsSync(links + d.Path.slice(5))) || (d.Path.startsWith('/tags2/') && fs.existsSync(links2 + d.Path.slice(6)))) ? 204 : 404);
       if (u.pathname === '/Library/Media/Updated') return end(204);
+      if (u.pathname === '/Items') return end(200, { TotalRecordCount: shown });
+      if (/^\/Items\/[^/]+\/Refresh$/.test(u.pathname)) { shown = 1000; return end(204); }
+      if (u.pathname === '/Library/VirtualFolders/Paths') { libs.find(l => l.Name === d.Name).Locations.push(d.PathInfo.Path); return end(204); }
       if (u.pathname === '/Library/VirtualFolders') {
         if (req.method === 'GET') return end(200, libs);
-        if (req.method === 'POST') { libs.push({ Name: u.searchParams.get('name'), Locations: d.LibraryOptions.PathInfos.map(p => p.Path) }); return end(204); }
+        if (req.method === 'POST') { libs.push({ ItemId: 'item' + libs.length, Name: u.searchParams.get('name'), Locations: d.LibraryOptions.PathInfos.map(p => p.Path) }); return end(204); }
         libs = libs.filter(l => l.Name !== u.searchParams.get('name')); return end(204);
       }
       end(404);
@@ -57,21 +61,21 @@ test('settings: checked, the key is never shown, and it is dropped when the addr
   await assert.rejects(jellyfin.makeLibrary('g'), code('NOT_SET_UP'));
   assert.throws(() => jellyfin.configure({ url: 'ftp://x' }), code('BAD_URL'));
   assert.throws(() => jellyfin.configure({ url: 'http://u:p@x' }), code('BAD_URL'));
-  assert.throws(() => jellyfin.configure({ linkDir: 'relative' }), code('BAD_PATH'));
+  assert.throws(() => jellyfin.configure({ places: [{ linkDir: 'relative', seenAs: '/x' }] }), code('BAD_PATH'));
   assert.throws(() => jellyfin.configure({ key: 'has "quotes" in it' }), code('BAD_KEY'));
-  jellyfin.configure({ url: 'http://127.0.0.1:1', key: KEY, linkDir: links, seenAs: '/tags/' });
+  jellyfin.configure({ url: 'http://127.0.0.1:1', key: KEY, places: [{ linkDir: links, seenAs: '/tags/' }] });
   assert.ok(!JSON.stringify(jellyfin.status()).includes(KEY));
   assert.equal(jellyfin.status().hasKey, true);
   assert.equal(fs.statSync(path.join(appdata, 'jellyfin.json')).mode & 0o777, 0o600);
   jellyfin.configure({ url: `http://127.0.0.1:${server.address().port}/` });
   assert.equal(jellyfin.status().hasKey, false);
   jellyfin.configure({ key: KEY });
-  assert.equal(jellyfin.status().seenAs, '/tags');
+  assert.equal(jellyfin.status().places[0].seenAs, '/tags');
 });
 
 test('test: both sides must see the same folder, outside of every library', async () => {
   assert.equal((await jellyfin.test()).version, '12.4.0');
-  assert.deepEqual(fs.readdirSync(links), []);
+  assert.deepEqual(fs.readdirSync(links), ['.kashibox-links']);
   blind = true; await assert.rejects(jellyfin.test(), code('NOT_THE_SAME_FOLDER')); blind = false;
   libs = [{ Name: 'x', Locations: ['/tags/'] }];
   await assert.rejects(jellyfin.test(), code('INSIDE_LIBRARY'));
@@ -129,11 +133,37 @@ test('the last copy of a video is never deleted, and other files in the folder a
   assert.equal(files().length, 3);
 });
 
+test('a library Jellyfin did not read completely is scanned again, once', async () => {
+  const id = Object.keys(jellyfin.status().tags)[0];
+  await new Promise(r => setTimeout(r, 150));
+  shown = 0; calls.length = 0;
+  await jellyfin.makeLibrary(id);
+  await new Promise(r => setTimeout(r, 400));
+  assert.equal(calls.filter(c => /Refresh$/.test(c)).length, 1);
+});
+
 test('a deleted tag or unreadable tags change nothing', async () => {
   const before = files();
   setTag(null); await jellyfin.syncAll(true);
   fs.writeFileSync(path.join(appdata, 'stars.json'), '{ broken'); await assert.rejects(jellyfin.syncAll(true), code('NO_TAGS'));
   assert.deepEqual(files(), before);
+});
+
+test('a second links folder can be added while libraries exist; the first one cannot be changed', async () => {
+  const one = { linkDir: links, seenAs: '/tags' }, two = { linkDir: links2, seenAs: '/tags2' };
+  assert.throws(() => jellyfin.configure({ places: [two] }), code('IN_USE'));
+  assert.throws(() => jellyfin.configure({ places: [one, { linkDir: links + '/in', seenAs: '/z' }] }), code('SAME_FOLDER'));
+  jellyfin.configure({ places: [one, two] });
+  assert.deepEqual(jellyfin.status().places, [one, two]);
+  await jellyfin.test();
+  // the links folder lies inside a source folder of the Library: nothing in it is listed there
+  fs.mkdirSync(path.join(links2, 'tag-x')); fs.linkSync(path.join(src, 'a.mp4'), path.join(links2, 'tag-x', 'dup.mp4'));
+  assert.equal(await library.addFolder(src), 0);
+  assert.deepEqual((await library.folder(links2)).dirs, []);
+  fs.unlinkSync(path.join(links2, 'tag-x', 'dup.mp4')); fs.rmdirSync(path.join(links2, 'tag-x'));
+  jellyfin.configure({ places: [two, one] });
+  blind = true; await assert.rejects(jellyfin.test(), e => e.code === 'NOT_THE_SAME_FOLDER' && e.place === 1); blind = false;
+  jellyfin.configure({ places: [one, two] });
 });
 
 test('removing takes the library and the links away, not the videos', async () => {
@@ -148,7 +178,7 @@ test('removing takes the library and the links away, not the videos', async () =
 test('a damaged settings file is not written over', () => {
   const f = path.join(appdata, 'jellyfin.json');
   fs.writeFileSync(f, '{ broken');
-  assert.throws(() => jellyfin.configure({ linkDir: '/x' }), code('UNREADABLE'));
+  assert.throws(() => jellyfin.configure({ places: [{ linkDir: '/x', seenAs: '/y' }] }), code('UNREADABLE'));
   assert.equal(fs.readFileSync(f, 'utf8'), '{ broken');
 });
 

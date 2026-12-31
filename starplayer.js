@@ -1808,7 +1808,7 @@
   const LIB_ID = /^l[0-9a-f]{12}$/;
 
   // What the page shows: a source, plus filters on top of it
-  const LIB_SOURCES = { all: 'Everything', mine: 'My library', tg: 'Telegram pins', gen: 'Made here', likes: 'Likes', bookmarked: 'Favorites', dir: 'Folder' };
+  const LIB_SOURCES = { all: 'Everything', mine: 'My library', tg: 'Telegram pins', gen: 'Made here', likes: 'Likes', bookmarked: 'Favorites', dir: 'Folder', dirs: 'Folders' };
   let libView = { src: 'mine', dir: '', deep: false, show: 'all' };       // show (folders only): all | in | out
   try { const v = JSON.parse(localStorage.getItem('sp_lib_view') || 'null'); if (v && LIB_SOURCES[v.src] && (v.src !== 'dir' || v.dir)) libView = Object.assign(libView, v); } catch (_) {}
   const libGroupIds = new Set(), libLvl = new Set();     // every picked tag, any picked number
@@ -1906,7 +1906,55 @@
   }
 
   // ── Going places ──
-  function libGo(view) {
+  // Back and Forward, like in a file browser: the places you were, for as long as the page is open
+  let libPast = [], libNext = [];
+  const libSpot = () => ({ src: libView.src, dir: libView.dir });
+  function libTravel(from, to) {
+    const spot = from.pop();
+    if (!spot) return;
+    to.push(libSpot());
+    libGo(spot, true);
+  }
+  // One folder up; above the folders you added is the list of them
+  function libUp() {
+    if (libView.src !== 'dir') return;
+    const d = libView.dir, inside = libInfo && libInfo.dirs.some(x => x !== d && libUnder(d, x));
+    if (inside) libOpenFolder(libDirOf(d)); else libGo({ src: 'dirs', dir: '' });
+  }
+  document.addEventListener('keydown', e => {
+    if (listTabKind !== 'library' || !e.altKey || e.key !== 'ArrowUp' || document.querySelector('.overlay-video, #sp-lib-modal')) return;
+    e.preventDefault(); libUp();
+  });
+  function buildPathBar() {
+    const bar = el('div', 'lib-path');
+    const nav = (cls, icon, label, on, go) => { const b = btn('lib-path-btn ' + cls, '', go, label); b.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="${icon}"/></svg>`; b.setAttribute('aria-label', label); b.disabled = !on; bar.appendChild(b); };
+    nav('back', 'M20 11H7.8l5.6-5.6L12 4l-8 8 8 8 1.4-1.4L7.8 13H20z', 'Back', libPast.length, () => libTravel(libPast, libNext));
+    nav('fwd', 'M4 13h12.2l-5.6 5.6L12 20l8-8-8-8-1.4 1.4 5.6 5.6H4z', 'Forward', libNext.length, () => libTravel(libNext, libPast));
+    nav('up', 'M13 20V7.8l5.6 5.6L20 12l-8-8-8 8 1.4 1.4L11 7.8V20z', 'Up one folder (Alt + Up)', libView.src === 'dir', libUp);
+    const crumbs = el('div', 'lib-path-crumbs');
+    const crumb = (name, title, go) => {
+      if (crumbs.children.length) crumbs.appendChild(el('span', 'lib-crumb-sep', '›'));
+      const c = go ? btn('lib-crumb-btn', name, go) : el('span', 'lib-crumb-here', name);
+      c.title = title; crumbs.appendChild(c);
+    };
+    const inDir = libView.src === 'dir';
+    crumb('Folders', 'All your folders', inDir ? () => libGo({ src: 'dirs', dir: '' }) : null);
+    if (inDir) {
+      let parents = libFolder && libFolder.parents;
+      if (!parents) {              // still loading: the path is known already
+        const root = ((libInfo && libInfo.dirs) || []).filter(d => libUnder(libView.dir, d)).sort((a, b) => b.length - a.length)[0] || libView.dir;
+        parents = [];
+        for (let d = libView.dir; ; d = libDirOf(d)) { parents.unshift({ path: d, name: libBaseName(d) }); if (d === root || d === '/') break; }
+      }
+      parents.forEach((p, i) => crumb(p.name, p.path, i < parents.length - 1 ? () => libOpenFolder(p.path) : null));
+    }
+    bar.appendChild(crumbs);
+    requestAnimationFrame(() => { crumbs.scrollLeft = crumbs.scrollWidth; });      // a long path: the end is what matters
+    return bar;
+  }
+
+  function libGo(view, travelling) {
+    if (!travelling && view.src !== undefined && (view.src !== libView.src || (view.dir || '') !== (libView.dir || ''))) { libPast.push(libSpot()); if (libPast.length > 100) libPast.shift(); libNext = []; }
     libView = Object.assign({}, libView, view);
     try { localStorage.setItem('sp_lib_view', JSON.stringify(libView)); } catch (_) {}
     libShown = []; libPanelOpen = false;
@@ -1983,6 +2031,7 @@
         if (libView.show === 'in') return mine.filter(v => (libView.deep ? libUnder(v.path, libView.dir) : libDirOf(v.path) === libView.dir));
         if (!libFolder) return [];
         return libView.show === 'out' ? libFolder.videosList.filter(v => !v.inLib) : libFolder.videosList;
+      case 'dirs': return [];
       default: return mine;
     }
   }
@@ -2034,21 +2083,13 @@
 
     // title: the source, or the way down to the open folder
     const title = el('span', 'stars-main-title lib-title');
-    if (libView.src === 'dir') {
-      const parents = libFolder ? libFolder.parents : [{ path: libView.dir, name: libBaseName(libView.dir) }];
-      parents.forEach((p, i) => {
-        if (i) title.appendChild(el('span', 'lib-crumb-sep', '›'));
-        const last = i === parents.length - 1;
-        const c = last ? el('span', 'lib-crumb-here', p.name) : btn('lib-crumb-btn', p.name, () => libOpenFolder(p.path));
-        c.title = p.path;
-        title.appendChild(c);
-      });
-    } else title.textContent = LIB_SOURCES[libView.src];
+    if (libView.src === 'dir') { title.textContent = libBaseName(libView.dir); title.title = libView.dir; }
+    else title.textContent = LIB_SOURCES[libView.src];
     const count = el('span', 'stars-main-count');
 
     const search = el('input', 'list-search');
     search.type = 'search'; search.value = listQuery;
-    search.placeholder = libView.src === 'dir' ? 'Search this folder' : 'Search names and usernames';
+    search.placeholder = libView.src === 'dirs' ? 'Find a folder' : libView.src === 'dir' ? 'Search this folder' : 'Search names and usernames';
     search.setAttribute('aria-label', search.placeholder);
     let timer = null;
     search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => {
@@ -2069,6 +2110,7 @@
     if (mobile) header.append(buildListGear(), buildListSeg('library'));
     header.append(actions, search, buildGridControls('library', grid, listViewEl));
     main.append(header);
+    if (libView.src === 'dir' || libView.src === 'dirs') main.append(buildPathBar());
     if (libView.src === 'dir') main.append(buildFolderBar());
     if (libView.src === 'mine') main.append(buildTreeBar());
     const chips = el('div', 'lib-chips'); main.append(chips);
@@ -2093,7 +2135,12 @@
       const capped = served && libFolder && libFolder.total > libFolder.files.length;
       count.textContent = capped && !libFilterCount() ? `${plural(libFolder.total, 'video')}, newest ${items.length.toLocaleString()} shown` : plural(items.length, 'video');
       if (libView.src === 'dir' && libFolder) paintSubfolders(grid, q);
-      if (!items.length) grid.appendChild(libEmptyNote(q));
+      if (libView.src === 'dirs') {
+        const dirs = libInfo.dirs.map(d => ({ name: libBaseName(d), path: d, videos: null, inLib: (libItems || []).filter(v => libUnder(v.path, d)).length, author: '' })).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+        count.textContent = plural(dirs.length, 'folder');
+        paintSubfolders(grid, q, dirs);
+      }
+      if (!items.length && !(libView.src === 'dirs' && libInfo && libInfo.dirs.length)) grid.appendChild(libEmptyNote(q));
       if (libIsTree()) paintLibTree(grid, items); else fillGrid(grid, items, (v, idx) => buildLibraryCard(v, idx, items));
       if (keep) { if (grid._fillTo) grid._fillTo(keep.loaded); grid.scrollTop = keep.scroll; }
       observeGridPreviews(grid);
@@ -2359,20 +2406,21 @@
     CANNOT_WRITE: 'This server cannot write to the links folder.', NOT_THE_SAME_FOLDER: 'Jellyfin does not see the links folder at that path.',
     INSIDE_LIBRARY: 'That folder is inside a library Jellyfin already has, so every video would show up there twice. Use a folder outside of it.',
     NAME_TAKEN: 'Jellyfin already has another library with that name.', EMPTY_TAG: 'That tag has no videos yet.', NO_SUCH_TAG: 'That tag is not there any more.',
-    NO_FILES: 'None of that tag\u2019s videos has a file on this server.', OTHER_DISK: 'That tag\u2019s videos are on a disk Jellyfin cannot see.',
+    SAME_FOLDER: 'The links folders must be separate, not the same or inside each other.',
+    NO_FILES: 'None of that tag\u2019s videos has a file on this server.', OTHER_DISK: 'That tag\u2019s videos are in a place without a links folder. Add one for it in Settings, Jellyfin.',
     SHARED_LIBRARY: 'That library has other folders in it too, so it was left alone. Remove it in Jellyfin.', BAD_URL: 'The address must look like http://server:8096.',
     BAD_KEY: 'That does not look like an API key.', BAD_PATH: 'Use full paths, starting with /.', IN_USE: 'The folders cannot be changed while there are tag libraries. Remove those first.',
     NO_TAGS: 'The tags could not be read.', UNREADABLE: 'The Jellyfin settings file on the server is damaged, so it was left alone.', ENOSPC: 'The disk is full.', EACCES: 'This server cannot write to the links folder.', EPERM: 'This server cannot write to the links folder.',
   };
-  const jfError = code => JF_ERR[code] || 'That did not work (' + code + ').';
-  let jf = null;            // what the server says: { ready, url, hasKey, linkDir, seenAs, tags }
+  const jfError = (code, place) => (JF_ERR[code] || 'That did not work (' + code + ').') + (place && jf && jf.places.length > 1 ? ` (links folder ${place})` : '');
+  let jf = null;            // what the server says: { ready, url, hasKey, places, tags }
   const jfLoad = () => fetch('/api/jellyfin', { cache: 'no-store' }).then(r => r.json()).then(d => { if (!d.error) jf = d; return d; }).catch(() => ({ error: 'UNKNOWN' }));
   const jfPost = body => fetch('/api/jellyfin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     .then(r => r.json()).then(d => { if (d.status) jf = d.status; return d; }).catch(() => ({ error: 'UNKNOWN' }));
   function jfSummary(r) {
     const s = [`${plural(r.linked, 'video')}`];
     if (r.missing) s.push(`${r.missing.toLocaleString()} without a file on the server`);
-    if (r.unreachable) s.push(`${r.unreachable.toLocaleString()} on a disk Jellyfin cannot see`);
+    if (r.unreachable) s.push(`${r.unreachable.toLocaleString()} in a place without a links folder`);
     return s.join(', ');
   }
   function jellyfinItems(g) {
@@ -2406,17 +2454,17 @@
 
   // Subfolders come first in the grid, as tiles across its whole width
   let libAllSubs = '';
-  function paintSubfolders(grid, q) {
-    const list = libFolder.dirs.filter(d => !q || d.name.toLowerCase().includes(q));
+  function paintSubfolders(grid, q, dirs) {
+    const list = (dirs || libFolder.dirs).filter(d => !q || d.name.toLowerCase().includes(q));
     if (!list.length) return;
     const box = el('div', 'lib-subs');
-    const all = libAllSubs === libFolder.path || q, max = isMobilePlayer() ? 12 : 48;
+    const all = dirs || libAllSubs === libFolder.path || q, max = isMobilePlayer() ? 12 : 48;
     (all ? list : list.slice(0, max)).forEach(d => {
       const b = btn('lib-sub', '', () => libOpenFolder(d.path), d.name);
       b.innerHTML = libIcon('folder', 22);
       const t = el('span', 'lib-sub-text');
       const nm = el('span', 'lib-sub-name', d.name);
-      const sub = el('span', 'lib-sub-count', (d.videos === null ? '' : plural(d.videos, 'video')) + (d.inLib ? ` · ${d.inLib.toLocaleString()} in library` : '') + (d.author ? ` · @${d.author}` : ''));
+      const sub = el('span', 'lib-sub-count', (d.videos === null ? '' : plural(d.videos, 'video')) + (d.inLib ? `${d.videos === null ? '' : ' · '}${d.inLib.toLocaleString()} in library` : '') + (d.author ? ` · @${d.author}` : ''));
       t.append(nm, sub); b.append(t);
       if (libWatchedBy(d.path)) { const s = el('span', 'lib-synced'); s.innerHTML = libIcon('sync', 14); s.title = 'Kept in sync'; b.append(s); }
       box.appendChild(b);
@@ -2515,6 +2563,7 @@
     if (n.gen) src('gen', n.gen);
     src('likes', likes); src('bookmarked', favs);
     src('all', null);
+    row({ label: 'Browse folders', icon: 'folder', active: libView.src === 'dirs', go: () => libGo({ src: 'dirs', dir: '' }) });
 
     // folders, as a tree
     head('Folders', btn('lib-side-add', '+ Add', () => showLibraryFolderPicker(), 'Choose a folder of the server'));
@@ -3361,15 +3410,26 @@
     fetch('/api/library/tg-sync', { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).then(st => { if (tgStatus.isConnected && tgStatus.textContent === '') tgShow(st); }).catch(() => {});
 
     // ── Jellyfin ──
-    const jfs = section('Jellyfin', 'Turn a tag into a Jellyfin library: open the \u22ef next to a tag. The library gets links to the tag\u2019s videos (no copies) and follows the tag. Make an API key in Jellyfin under Dashboard, API Keys; it is kept on this server and never sent to the browser.');
-    const jfIn = (label, placeholder, type) => {
+    const jfs = section('Jellyfin', 'Turn a tag into a Jellyfin library: open the \u22ef next to a tag. The library gets links to the tag\u2019s videos (no copies) and follows the tag. Jellyfin only needs to see the links folders, not your video folders. Links cannot cross mounts, so each place your videos are in (like /library1 and /library2) needs a links folder inside it. Make an API key in Jellyfin under Dashboard, API Keys; it is kept on this server and never sent to the browser.');
+    const jfIn = (label, placeholder, type, into) => {
       const r = el('label', 'set-try jf-row'), i = el('input', 'set-input');
       i.type = type || 'text'; i.placeholder = placeholder; i.autocomplete = type === 'password' ? 'new-password' : 'off'; i.spellcheck = false;
-      r.append(el('span', 'jf-label', label), i); jfs.appendChild(r);
+      r.append(el('span', 'jf-label', label), i); (into || jfs).appendChild(r);
       return i;
     };
     const jfUrl = jfIn('Address', 'http://192.168.1.10:8096'), jfKey = jfIn('API key', 'Paste the key', 'password');
-    const jfDir = jfIn('Links folder, on this server', '/library2/jellyfin-tags'), jfSeen = jfIn('The same folder, in Jellyfin', '/tags');
+    const jfPlaces = el('div'); jfs.appendChild(jfPlaces);
+    let jfRows = [];
+    const jfAddRow = p => {
+      const box = el('div', 'jf-place'), n = jfRows.length;
+      jfPlaces.appendChild(box);
+      const row = { box, dir: jfIn('Links folder, on this server', `/library${n + 1}/.kashibox-jellyfin`, 'text', box), seen: jfIn('The same folder, in Jellyfin', '/kashibox' + (n ? n + 1 : ''), 'text', box) };
+      if (p) { row.dir.value = p.linkDir; row.seen.value = p.seenAs; }
+      if (n) box.appendChild(btn('lib-link', 'Remove this folder', () => { box.remove(); jfRows = jfRows.filter(x => x !== row); }));
+      jfRows.push(row);
+    };
+    jfAddRow();
+    jfs.appendChild(btn('lib-link jf-more', '+ Another links folder', () => jfAddRow()));
     const jfStatus = el('div', 'set-status'), jfList = el('div', 'jf-list');
     const jfPaint = () => {
       jfList.innerHTML = '';
@@ -3387,16 +3447,18 @@
     };
     const jfShow = () => {
       if (!jf) return;
-      jfUrl.value = jf.url; jfDir.value = jf.linkDir; jfSeen.value = jf.seenAs; jfKey.value = '';
+      jfUrl.value = jf.url; jfKey.value = '';
+      jfPlaces.innerHTML = ''; jfRows = []; (jf.places.length ? jf.places : [null]).forEach(jfAddRow);
       jfKey.placeholder = jf.hasKey ? 'Saved. Paste a new one to replace it' : 'Paste the key';
       jfPaint();
     };
     const jfSave = btn('set-btn', 'Save and test', () => {
-      if (!jfUrl.value.trim() || !jfDir.value.trim() || !jfSeen.value.trim() || !(jfKey.value.trim() || (jf && jf.hasKey && jfUrl.value.trim().replace(/\/+$/, '') === jf.url))) { jfStatus.textContent = 'Fill in all four fields.'; return; }
+      const places = jfRows.map(r => ({ linkDir: r.dir.value.trim(), seenAs: r.seen.value.trim() })).filter((p, i) => !i || p.linkDir || p.seenAs);
+      if (!jfUrl.value.trim() || places.some(p => !p.linkDir || !p.seenAs) || !(jfKey.value.trim() || (jf && jf.hasKey && jfUrl.value.trim().replace(/\/+$/, '') === jf.url))) { jfStatus.textContent = 'Fill in all the fields.'; return; }
       jfSave.disabled = true; jfStatus.textContent = 'Testing…';
-      jfPost({ config: { url: jfUrl.value.trim(), key: jfKey.value.trim(), linkDir: jfDir.value.trim(), seenAs: jfSeen.value.trim() } })
+      jfPost({ config: { url: jfUrl.value.trim(), key: jfKey.value.trim(), places } })
         .then(r => { if (r.error) return r; jfShow(); return jfPost({ test: true }); })
-        .then(r => { jfStatus.textContent = r.error ? jfError(r.error) : `Connected to Jellyfin ${r.version}. Use the \u22ef next to a tag to make a library.`; })
+        .then(r => { jfStatus.textContent = r.error ? jfError(r.error, r.place) : `Connected to Jellyfin ${r.version}. Use the \u22ef next to a tag to make a library.`; })
         .finally(() => { jfSave.disabled = false; });
     });
     jfs.append(jfSave, jfStatus, jfList);
@@ -10049,6 +10111,13 @@ render();
       .lib-ico { flex-shrink: 0; opacity: .75; }
       .lib-header .lib-head-row { display: flex; align-items: baseline; gap: 10px; flex: 1 1 100%; min-width: 0; }
       .lib-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .lib-path { display: flex; align-items: center; gap: 4px; margin: 10px 18px 0; padding: 4px 6px; background: rgba(0,0,0,.22); border: 1px solid #3c3c3c; border-radius: 9px; flex-shrink: 0; min-width: 0; }
+      .lib-path-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 30px; background: none; border: none; color: #ccc; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
+      .lib-path-btn:hover:not(:disabled) { background: rgba(255,255,255,.14); color: #fff; }
+      .lib-path-btn:disabled { opacity: .3; cursor: default; }
+      .lib-path-crumbs { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; font-size: 14px; padding: 0 8px; margin-left: 4px; border-left: 1px solid #444; scrollbar-width: none; }
+      .jf-place + .jf-place { border-top: 1px solid #383838; padding-top: 10px; }
+      .jf-more { display: block; margin: 0 0 12px; }
       .lib-crumb-btn { background: none; border: none; color: #8ab4f8; font: inherit; padding: 0 2px; cursor: pointer; }
       .lib-crumb-btn:hover { text-decoration: underline; }
       .lib-crumb-sep { color: #777; margin: 0 5px; }
@@ -10886,6 +10955,8 @@ render();
         .lib-twist { width: 30px; font-size: 14px; }
         .lib-side-find, .lib-modal .set-input { font-size: 16px; }
         .lib-subs { grid-template-columns: 1fr 1fr; }
+        .lib-path { margin: 8px 10px 0; }
+        .lib-path-btn { width: 38px; height: 38px; }
         .lib-node-row { margin-left: calc(var(--depth, 0) * 12px); }
         .lib-node-main { padding: 12px 8px; }
         .lib-more { padding: 6px 10px; }

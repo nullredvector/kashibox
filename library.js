@@ -23,6 +23,8 @@ const APPDATA     = path.join(ARCHIVE_DIR, 'data', '.appdata');
 const FILE        = path.join(APPDATA, 'library.json');
 const COVER_DIR   = path.join(APPDATA, 'library-covers');
 
+// A folder with this file in it holds kashibox's own links (jellyfin.js): the same videos a second time, so nothing in it is listed
+const LINKS_MARK  = '.kashibox-links';
 const VIDEO_EXT   = /\.(mp4|m4v|f4v|mov|webm)$/i;
 const MAX_FILES   = 100000;
 const MAX_DEPTH   = 24;
@@ -113,6 +115,7 @@ async function walkNow(dir, progress, known) {
     seen.add(d);
     let entries = [];
     try { entries = await fs.promises.readdir(d, { withFileTypes: true }); } catch (e) { if (depth === 0) throw e; return; }
+    if (entries.some(e => e.name === LINKS_MARK)) return;
     for (const e of entries) {
       if (e.name.startsWith('.') || found.length >= MAX_FILES) continue;
       const full = path.join(d, e.name);
@@ -236,6 +239,7 @@ async function folder(p, opts) {
   if (!src) return { error: 'NOT_A_LIBRARY_FOLDER' };
   let entries;
   try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { return { error: (e && e.code) || 'UNKNOWN' }; }
+  if (entries.some(e => e.name === LINKS_MARK)) entries = [];
   const lib = load(), meta = loadMeta(), authorOf = authorResolver(meta);
   const idxEntry = loadIndex()[src], counts = countsFor(src);
   // the count is brought up to date once this folder has been read, so the two never compete for the disk
@@ -684,5 +688,5 @@ function authorsOf(ids) {
   return out;
 }
 
-module.exports = { authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
+module.exports = { LINKS_MARK, authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
   setAuthor, setFolderAuthor, overview, list, fileFor, coverFor, sourceDirs };

@@ -1,6 +1,6 @@
 'use strict';
-// Tags as Jellyfin libraries. A tag you pick gets a folder of its own under the link folder (a folder kashibox can write to
-// and Jellyfin can read), filled with links to the tag's videos, and Jellyfin gets a library with the tag's name on that
+// Tags as Jellyfin libraries. A tag you pick gets a folder of its own under a links folder (a folder kashibox can write to
+// and Jellyfin can read; one per disk location, since a hard link cannot cross mounts), filled with links to the tag's videos, and Jellyfin gets a library with the tag's name on that
 // folder. The folder then follows the tag: videos tagged later are linked, untagged or hidden ones are unlinked.
 // Nothing is copied and no video is ever deleted: a link is only taken away while the file still has another name.
 // The API key stays on the server: no route returns it, and jellyfin.json is not served. Tag, file and folder names are
@@ -23,14 +23,16 @@ const LINK_RE     = /\[(\d{1,32}|l[0-9a-f]{12})\]\.[a-z0-9]{2,5}$/i;      // the
 const fail = code => Object.assign(new Error(code), { code });
 const plain = x => (x && typeof x === 'object' && !Array.isArray(x) ? x : {});
 
-// ── The settings file: { url, key, linkDir, seenAs, tags: { <tag id>: { library, folder, last } } } ──
+// ── The settings file: { url, key, linkDir, seenAs, more: [{ linkDir, seenAs }], tags: { <tag id>: { library, folder, last } } } ──
+// linkDir/seenAs are the first links folder (as we see it / as Jellyfin sees it), more holds the others.
 function load() {
   let raw;
-  try { raw = fs.readFileSync(FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { url: '', key: '', linkDir: '', seenAs: '', tags: {} }; throw fail('UNREADABLE'); }
+  try { raw = fs.readFileSync(FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT') return { url: '', key: '', linkDir: '', seenAs: '', more: [], tags: {} }; throw fail('UNREADABLE'); }
   let d;
   try { d = plain(JSON.parse(raw)); } catch (_) { throw fail('UNREADABLE'); }        // never written over
   const s = k => (typeof d[k] === 'string' ? d[k] : '');
-  return { url: s('url'), key: s('key'), linkDir: s('linkDir'), seenAs: s('seenAs'), tags: plain(d.tags) };
+  return { url: s('url'), key: s('key'), linkDir: s('linkDir'), seenAs: s('seenAs'), tags: plain(d.tags),
+    more: (Array.isArray(d.more) ? d.more : []).filter(m => m && typeof m.linkDir === 'string' && typeof m.seenAs === 'string') };
 }
 function save(d) {
   fs.mkdirSync(APPDATA, { recursive: true });
@@ -38,6 +40,7 @@ function save(d) {
   fs.writeFileSync(tmp, JSON.stringify(d, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, FILE);
 }
+const placesOf = c => [{ linkDir: c.linkDir, seenAs: c.seenAs }, ...c.more].map(({ linkDir, seenAs }) => ({ linkDir, seenAs }));
 const ready = c => !!(c.url && c.key && c.linkDir && c.seenAs);
 
 // What the page may know: everything but the key
@@ -45,7 +48,7 @@ function status() {
   const c = load();
   const tags = {};
   for (const [id, t] of Object.entries(c.tags)) tags[id] = { library: t.library, last: t.last || null };
-  return { ready: ready(c), url: c.url, hasKey: !!c.key, linkDir: c.linkDir, seenAs: c.seenAs, tags };
+  return { ready: ready(c), url: c.url, hasKey: !!c.key, places: placesOf(c).filter(p => p.linkDir), tags };
 }
 
 function configure(p) {
@@ -62,12 +65,15 @@ function configure(p) {
     if (!/^[\w-]{8,200}$/.test(p.key.trim())) throw fail('BAD_KEY');
     c.key = p.key.trim();
   }
-  for (const k of ['linkDir', 'seenAs']) {
-    if (p[k] === undefined) continue;
-    const v = abs(p[k]);
-    if (!v || v === '/') throw fail('BAD_PATH');
-    if (v !== c[k] && Object.keys(c.tags).length) throw fail('IN_USE');      // the libraries point at the old place
-    c[k] = v;
+  if (p.places !== undefined) {
+    if (!Array.isArray(p.places) || !p.places.length || p.places.length > 8) throw fail('BAD_PATH');
+    const next = p.places.map(x => ({ linkDir: abs(x && x.linkDir), seenAs: abs(x && x.seenAs) }));
+    if (next.some(x => !x.linkDir || !x.seenAs || x.linkDir === '/' || x.seenAs === '/')) throw fail('BAD_PATH');
+    const clash = (a, b) => within(a, b) || within(b, a);
+    if (next.some((x, n) => next.some((y, m) => m < n && (clash(x.linkDir, y.linkDir) || clash(x.seenAs, y.seenAs))))) throw fail('SAME_FOLDER');
+    // libraries point at the folders in use: more can be added, but those must stay
+    if (Object.keys(c.tags).length && !placesOf(c).every(o => next.some(x => x.linkDir === o.linkDir && x.seenAs === o.seenAs))) throw fail('IN_USE');
+    c.linkDir = next[0].linkDir; c.seenAs = next[0].seenAs; c.more = next.slice(1);
   }
   save(c);
 }
@@ -102,16 +108,27 @@ async function test() {
   if (!ready(c)) throw fail('NOT_SET_UP');
   const info = await call(c, 'GET', '/System/Info');
   if (!info || !info.Version) throw fail('NOT_JELLYFIN');
-  const name = '.check-' + crypto.randomBytes(6).toString('hex'), dir = path.join(c.linkDir, name);
-  try { fs.mkdirSync(dir, { recursive: true }); } catch (_) { throw fail('CANNOT_WRITE'); }
-  try { if (!(await sees(c, c.seenAs + '/' + name, false))) throw fail('NOT_THE_SAME_FOLDER'); } finally { try { fs.rmdirSync(dir); } catch (_) {} }
+  for (const [n, p] of placesOf(c).entries()) {
+    const at = e => Object.assign(e, { place: n + 1 });
+    const name = '.check-' + crypto.randomBytes(6).toString('hex'), dir = path.join(p.linkDir, name);
+    try { mark(p); fs.mkdirSync(dir); } catch (_) { throw at(fail('CANNOT_WRITE')); }
+    try { if (!(await sees(c, p.seenAs + '/' + name, false))) throw at(fail('NOT_THE_SAME_FOLDER')); } finally { try { fs.rmdirSync(dir); } catch (_) {} }
+  }
   await apart(c);
   return { version: String(info.Version).slice(0, 20) };
 }
 
-// The link folder must not sit inside a library Jellyfin already has: every linked video would show up there a second time
+// The Library does not list what is in a folder with this file: the links are videos it already has
+function mark(p) {
+  fs.mkdirSync(p.linkDir, { recursive: true });
+  const f = path.join(p.linkDir, library.LINKS_MARK);
+  if (!fs.existsSync(f)) fs.writeFileSync(f, '');
+}
+
+// A links folder must not sit inside a library Jellyfin already has: every linked video would show up there a second time
 async function apart(c) {
-  if (await findLibrary(c, v => (v.Locations || []).some(l => within(c.seenAs, String(l).replace(/(.)\/+$/, '$1'))))) throw fail('INSIDE_LIBRARY');
+  const libs = (await call(c, 'GET', '/Library/VirtualFolders')) || [];
+  placesOf(c).forEach((p, n) => { if (libs.some(v => (v.Locations || []).some(l => within(p.seenAs, String(l).replace(/(.)\/+$/, '$1'))))) throw Object.assign(fail('INSIDE_LIBRARY'), { place: n + 1 }); });
 }
 
 // ── Links ──
@@ -142,56 +159,98 @@ function linkName(id, who, title, ext) {
 
 const lstat = p => fs.promises.lstat(p).catch(e => { if (e.code === 'ENOENT') return null; throw e; });
 
-// Make `dir` hold one link for each wanted video, and nothing else of ours
-async function fillFolder(c, dir, ids, table) {
+// Make the tag's folders hold one link for each wanted video, and nothing else of ours. A video is linked in the first links
+// folder that is on the same mount; without one, a symlink in the first folder does if Jellyfin sees the file at our path.
+async function fillFolders(c, folder, ids, table) {
   const out = { videos: ids.length, linked: 0, added: 0, removed: 0, missing: 0, unreachable: 0, kept: 0 };
-  await fs.promises.mkdir(dir, { recursive: true });
-  const have = new Map();                         // id -> [names]
-  for (const n of await fs.promises.readdir(dir)) { const m = LINK_RE.exec(n); if (m) (have.get(m[1]) || have.set(m[1], []).get(m[1])).push(n); }
+  const spots = placesOf(c).map(p => ({ dir: path.join(p.linkDir, folder), changed: false, have: new Map(), count: 0 }));
+  for (const s of spots) {
+    let names = [];
+    try { names = await fs.promises.readdir(s.dir); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    for (const n of names) { const m = LINK_RE.exec(n); if (m) (s.have.get(m[1]) || s.have.set(m[1], []).get(m[1])).push(n); }
+  }
   const authors = library.authorsOf(ids), archive = tvAuthor.locate(ARCHIVE_DIR);
   const seenThere = new Map();                    // mount -> can Jellyfin read files at the same path as we do?
 
   // takes a name away, unless that would delete the last copy of a video
-  const drop = async (name, spare) => {
-    const p = path.join(dir, name), st = await lstat(p);
-    if (!st) return true;
-    if (!st.isSymbolicLink() && !(st.isFile() && st.nlink > 1) && !spare) { out.kept++; return false; }
-    await fs.promises.unlink(p); return true;
+  const drop = async (s, name, spare) => {
+    const p = path.join(s.dir, name), st = await lstat(p);
+    if (!st) return;
+    if (!st.isSymbolicLink() && !(st.isFile() && st.nlink > 1) && !spare) { out.kept++; s.count++; return; }
+    await fs.promises.unlink(p); s.changed = true; out.removed++;
   };
 
   for (const id of ids) {
-    const names = have.get(id) || [];
-    have.delete(id);
+    const olds = spots.flatMap(s => (s.have.get(id) || []).map(name => ({ s, name })));
+    spots.forEach(s => s.have.delete(id));
     let file = null, who = '', title = '';
     if (id[0] === 'l') { file = library.fileFor(id); who = authors.get(id) || ''; title = file ? path.basename(file, path.extname(file)) : ''; }
     else { const a = archive(id); if (a) { file = a.file; who = a.name; } }
     const src = file && await fs.promises.stat(file).catch(() => null);
-    if (!src || !src.isFile()) { out.missing++; if (names.length) out.linked++; continue; }       // gone or not mounted: leave what is there
-    const name = linkName(id, who, title, path.extname(file).toLowerCase()), dest = path.join(dir, name);
+    if (!src || !src.isFile()) { out.missing++; if (olds.length) out.linked++; olds.forEach(o => { o.s.count++; }); continue; }       // gone or not mounted: leave what is there
+    const name = linkName(id, who, title, path.extname(file).toLowerCase());
 
-    const near = nameInMount(table, file, dir), nearSt = near && await fs.promises.stat(near).catch(() => null);
-    const hard = nearSt && nearSt.ino === src.ino && nearSt.dev === src.dev;
-    const cur = await lstat(dest);
-    const good = cur && (cur.isSymbolicLink() ? !hard && (await fs.promises.readlink(dest)) === file : cur.ino === src.ino && cur.dev === src.dev);
-    if (!good) {
-      const tmp = path.join(dir, '.new-' + id);
-      await fs.promises.unlink(tmp).catch(() => {});
+    let to = null, near = null;
+    for (const s of spots) {
+      const n = nameInMount(table, file, s.dir), st = n && await fs.promises.stat(n).catch(() => null);
+      if (st && st.ino === src.ino && st.dev === src.dev) { to = s; near = n; break; }
+    }
+    const isGood = async s => {
+      const cur = await lstat(path.join(s.dir, name));
+      return !!cur && (cur.isSymbolicLink() ? !near && (await fs.promises.readlink(path.join(s.dir, name))) === file : cur.ino === src.ino && cur.dev === src.dev);
+    };
+    if (!to || !(await isGood(to))) {
       let made = false;
-      if (hard) made = await fs.promises.link(near, tmp).then(() => true, e => { if (['EXDEV', 'EPERM', 'EMLINK'].includes(e.code)) return false; throw e; });
+      if (to) {
+        const tmp = path.join(to.dir, '.new-' + id);
+        await fs.promises.mkdir(to.dir, { recursive: true });
+        await fs.promises.unlink(tmp).catch(() => {});
+        made = await fs.promises.link(near, tmp).then(() => true, e => { if (['EXDEV', 'EPERM', 'EMLINK'].includes(e.code)) return false; throw e; });
+        if (made) await fs.promises.rename(tmp, path.join(to.dir, name));         // an older copy of the same video is replaced by the current one
+      }
       if (!made) {
+        to = spots[0]; near = null;
         const m = mountOf(table, file), key = m ? m.at : '';
         if (!seenThere.has(key)) seenThere.set(key, await sees(c, file, true));
-        if (seenThere.get(key)) { await fs.promises.symlink(file, tmp); made = true; }
+        if (!seenThere.get(key)) { out.unreachable++; olds.forEach(o => { o.s.count++; }); continue; }
+        if (await isGood(to)) made = null;
+        else {
+          const tmp = path.join(to.dir, '.new-' + id);
+          await fs.promises.mkdir(to.dir, { recursive: true });
+          await fs.promises.unlink(tmp).catch(() => {});
+          await fs.promises.symlink(file, tmp); await fs.promises.rename(tmp, path.join(to.dir, name)); made = true;
+        }
       }
-      if (!made) { out.unreachable++; continue; }
-      await fs.promises.rename(tmp, dest);         // an older copy of the same video is replaced by the current one
-      out.added++;
+      if (made) { out.added++; to.changed = true; }
     }
-    out.linked++;
-    for (const old of names) if (old !== name && await drop(old, true)) out.removed++;      // the same video under its old name
+    out.linked++; to.count++;
+    for (const o of olds) if (o.s !== to || o.name !== name) await drop(o.s, o.name, true);      // the same video under an old name or in another folder
   }
-  for (const names of have.values()) for (const n of names) if (await drop(n)) out.removed++;
-  return out;
+  for (const s of spots) for (const names of s.have.values()) for (const n of names) await drop(s, n);
+  return { out, spots };
+}
+
+// Jellyfin's own scan can miss a library that changed while another scan was running. So look again a little later, and
+// have it scan that one library when videos are missing (a few tries at most, spaced out).
+const SETTLE_MS = Number(process.env.JELLYFIN_SETTLE_MS) || 20000;
+const settling = new Map();                       // tag id -> timer
+function settle(id, want, tries = 4) {
+  clearTimeout(settling.get(id));
+  const t = setTimeout(async () => {
+    settling.delete(id);
+    try {
+      const c = load(), tag = c.tags[id];
+      if (!tag || !ready(c)) return;
+      const mine = await findLibrary(c, holds(pathsThere(c, tag)));
+      if (!mine || !mine.ItemId) return;
+      const q = await call(c, 'GET', '/Items', { parentId: mine.ItemId, recursive: 'true', includeItemTypes: 'Video,Movie', limit: '0' });
+      if (!q || !(q.TotalRecordCount < want)) return;
+      await call(c, 'POST', `/Items/${encodeURIComponent(mine.ItemId)}/Refresh`, { metadataRefreshMode: 'Default', imageRefreshMode: 'Default' });
+    } catch (_) {}
+    if (tries > 1 && !settling.has(id)) settle(id, want, tries - 1);
+  }, SETTLE_MS);
+  t.unref();
+  settling.set(id, t);
 }
 
 // ── Tags ──
@@ -210,17 +269,27 @@ function wantedIds(g) {
 const stampOf = ids => crypto.createHash('sha1').update(ids.slice().sort().join()).digest('hex');
 const checked = new Map();     // tag id -> { stamp, at }
 
-const pathThere = (c, t) => c.seenAs.replace(/\/$/, '') + '/' + t.folder;
+const pathsThere = (c, t) => placesOf(c).map(p => p.seenAs + '/' + t.folder);
 const findLibrary = async (c, test) => ((await call(c, 'GET', '/Library/VirtualFolders')) || []).find(test);
-const holds = p => v => (v.Locations || []).some(l => String(l).replace(/\/+$/, '') === p);
+const locations = v => (v.Locations || []).map(l => String(l).replace(/(.)\/+$/, '$1'));
+const holds = paths => v => locations(v).some(l => paths.includes(l));
 
 async function syncTag(c, id, g, force) {
   const t = c.tags[id], ids = wantedIds(g), stamp = stampOf(ids), was = checked.get(id);
   if (!force && was && was.stamp === stamp && Date.now() - was.at < FULL_MS) return null;
   let r;
   try {
-    r = await fillFolder(c, path.join(c.linkDir, t.folder), ids, mountTable());
-    if (r.added || r.removed) await call(c, 'POST', '/Library/Media/Updated', null, { Updates: [{ Path: pathThere(c, t), UpdateType: 'Modified' }] });
+    const done = await fillFolders(c, t.folder, ids, mountTable()), there = pathsThere(c, t);
+    r = done.out;
+    const changed = there.filter((_, n) => done.spots[n].changed), used = there.filter((_, n) => done.spots[n].count);
+    if (changed.length) {
+      // the first video from another disk: the library gets that folder too
+      const mine = await findLibrary(c, holds(there));
+      if (mine) for (const p of used) if (!locations(mine).includes(p)) await call(c, 'POST', '/Library/VirtualFolders/Paths', { refreshLibrary: 'true' }, { Name: mine.Name, PathInfo: { Path: p } });
+      await call(c, 'POST', '/Library/Media/Updated', null, { Updates: changed.map(p => ({ Path: p, UpdateType: 'Modified' })) });
+      if (mine) settle(id, r.linked);
+    }
+    Object.defineProperty(r, 'used', { value: used, enumerable: false });
     checked.set(id, { stamp, at: Date.now() });
     r.ok = true;
   } catch (e) { r = { ok: false, error: e.code || 'UNKNOWN' }; }
@@ -238,28 +307,28 @@ const makeLibrary = id => oneByOne(async () => {
   if (!g) throw fail('NO_SUCH_TAG');
   const had = c.tags[id];
   const t = had || { library: safeName(g.name).slice(0, 80).replace(/[. ]+$/, '') || 'kashibox', folder: 'tag-' + crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 12) };
-  const there = pathThere(c, t);
+  const there = pathsThere(c, t);
   await apart(c);
   const mine = await findLibrary(c, holds(there));
   if (!mine && await findLibrary(c, v => String(v.Name).toLowerCase() === t.library.toLowerCase())) throw fail('NAME_TAKEN');
   if (mine) t.library = mine.Name;                 // it may have been renamed in Jellyfin
   const ids = wantedIds(g);
   if (!ids.length && !had) throw fail('EMPTY_TAG');
-  fs.mkdirSync(path.join(c.linkDir, t.folder), { recursive: true });
-  if (!(await sees(c, there, false))) { if (!had) { try { fs.rmdirSync(path.join(c.linkDir, t.folder)); } catch (_) {} } throw fail('NOT_THE_SAME_FOLDER'); }
+  placesOf(c).forEach(mark);
   c.tags[id] = t; save(c);
   const r = await syncTag(c, id, g, true);
   if (!r.ok) throw fail(r.error);
   if (!mine && !r.linked) {                        // nothing to show: no empty library
-    try { fs.rmdirSync(path.join(c.linkDir, t.folder)); } catch (_) {}
     const now = load(); delete now.tags[id]; save(now); checked.delete(id);
     throw fail(r.unreachable ? 'OTHER_DISK' : 'NO_FILES');
   }
+  for (const p of r.used) if (!mine && !(await sees(c, p, false))) throw fail('NOT_THE_SAME_FOLDER');
   if (!mine) {
     await call(c, 'POST', '/Library/VirtualFolders', { name: t.library, collectionType: 'homevideos', refreshLibrary: 'true' }, {
-      LibraryOptions: { Enabled: true, EnablePhotos: false, EnableRealtimeMonitor: true, EnableInternetProviders: false, EnableEmbeddedTitles: false, SaveLocalMetadata: false, PathInfos: [{ Path: there }] },
+      LibraryOptions: { Enabled: true, EnablePhotos: false, EnableRealtimeMonitor: true, EnableInternetProviders: false, EnableEmbeddedTitles: false, SaveLocalMetadata: false, PathInfos: r.used.map(p => ({ Path: p })) },
     });
   }
+  settle(id, r.linked);
   return Object.assign({ library: t.library, created: !mine }, r);
 });
 
@@ -268,14 +337,13 @@ const removeLibrary = id => oneByOne(async () => {
   const c = load(), t = c.tags[id];
   if (!t) throw fail('NO_SUCH_TAG');
   if (!ready(c)) throw fail('NOT_SET_UP');
-  const mine = await findLibrary(c, holds(pathThere(c, t)));
+  const there = pathsThere(c, t), mine = await findLibrary(c, holds(there));
   if (mine) {
-    if (mine.Locations.length > 1) throw fail('SHARED_LIBRARY');         // more folders were added to it in Jellyfin
+    if (!locations(mine).every(l => there.includes(l))) throw fail('SHARED_LIBRARY');         // more folders were added to it in Jellyfin
     await call(c, 'DELETE', '/Library/VirtualFolders', { name: mine.Name, refreshLibrary: 'true' });
   }
-  const dir = path.join(c.linkDir, t.folder);
-  const r = fs.existsSync(dir) ? await fillFolder(c, dir, [], mountTable()) : { removed: 0, kept: 0 };
-  try { fs.rmdirSync(dir); } catch (_) {}          // stays when something else is in it
+  const r = (await fillFolders(c, t.folder, [], mountTable())).out;
+  for (const p of placesOf(c)) { try { fs.rmdirSync(path.join(p.linkDir, t.folder)); } catch (_) {} }      // stays when something else is in it
   delete c.tags[id]; save(c); checked.delete(id);
   return { library: t.library, removed: r.removed, kept: r.kept };
 });
