@@ -91,6 +91,7 @@ function save(data) {
 //   debugBanner true = show the status banner at startup (Capacitor / Cast diagnostics)
 //   tgDb        absolute path to the Telegram downloader's db.sqlite ('' = off): its pinned videos are kept in the Library
 //   tgSyncMin   minutes between checks of the downloader's pins (default 1)
+//   libScanMin  minutes between looks at the Library folders that are kept in sync (default 10)
 //   scoutEnabled / scoutDaily / scoutMin / scoutFrom / scoutTo  the For You scout's limits (it reads them from settings.json)
 function cleanSettings(input) {
   const s = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
@@ -114,6 +115,7 @@ function cleanSettings(input) {
     out.tgDb = d;
   }
   if (Number.isInteger(s.tgSyncMin) && s.tgSyncMin >= 1 && s.tgSyncMin <= 1440) out.tgSyncMin = s.tgSyncMin;     // minutes between checks for new pins
+  if (Number.isInteger(s.libScanMin) && s.libScanMin >= 1 && s.libScanMin <= 1440) out.libScanMin = s.libScanMin;
   // The For You scout (another program) reads these from settings.json: off unless scoutEnabled is true
   if (typeof s.scoutEnabled === 'boolean') out.scoutEnabled = s.scoutEnabled;
   if (Number.isInteger(s.scoutDaily) && s.scoutDaily >= 0 && s.scoutDaily <= 1000) out.scoutDaily = s.scoutDaily;     // videos it may look at per day
