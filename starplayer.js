@@ -1635,7 +1635,7 @@
   function buildListSeg(kind) {
     const seg = document.createElement('div');
     seg.className = 'list-seg';
-    Object.entries(LIST_PAGES).forEach(([k, m]) => {
+    Object.entries(LIST_PAGES).sort(([a], [b]) => (b === 'library') - (a === 'library')).forEach(([k, m]) => {      // the Library first
       const b = document.createElement('button');
       b.className = 'list-seg-btn' + (k === kind ? ' on' : '');
       b.textContent = m.title;
@@ -1881,6 +1881,7 @@
     gen: '<path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z"/>',
     likes: '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>',
     bookmarked: '<path d="M17 3H7a2 2 0 0 0-2 2v16l7-3 7 3V5a2 2 0 0 0-2-2z"/>',
+    tag: '<path d="M21.4 11.6l-9-9A2 2 0 0 0 11 2H4a2 2 0 0 0-2 2v7c0 .6.2 1.1.6 1.4l9 9a2 2 0 0 0 2.8 0l7-7a2 2 0 0 0 0-2.8zM5.5 7A1.5 1.5 0 1 1 7 5.5 1.5 1.5 0 0 1 5.5 7z"/>',
     sync: '<path d="M12 4V1L8 5l4 4V6a6 6 0 0 1 5.3 8.8l1.5 1.5A8 8 0 0 0 12 4zm0 14a6 6 0 0 1-5.3-8.8L5.2 7.7A8 8 0 0 0 12 20v3l4-4-4-4v3z"/>',
   };
   const libIcon = (name, size) => `<svg class="lib-ico" viewBox="0 0 24 24" width="${size || 16}" height="${size || 16}" fill="currentColor" aria-hidden="true">${LIB_ICON[name]}</svg>`;
@@ -2012,7 +2013,7 @@
   // ── The page ──
   function renderLibraryPage() {
     const mobile = isMobilePlayer();
-    const viewKey = JSON.stringify([libView, listQuery, [...libGroupIds], [...libLvl], libUser, libStarred, libUntagged, libNoUser, getSort('library')]);
+    const viewKey = JSON.stringify([libView, listQuery, [...libGroupIds], [...libLvl], libUser, libStarred, libUntagged, libNoUser, getSort('library'), libBy]);
     const prev = listViewEl.querySelector('#list-grid');
     const keep = prev && libKeep === viewKey ? { loaded: prev.querySelectorAll('.stars-grid-card').length, scroll: prev.scrollTop } : null;
     const sideScroll = listViewEl.querySelector('#lib-sidebar')?.scrollTop || 0;
@@ -2069,6 +2070,7 @@
     header.append(actions, search, buildGridControls('library', grid, listViewEl));
     main.append(header);
     if (libView.src === 'dir') main.append(buildFolderBar());
+    if (libView.src === 'mine') main.append(buildTreeBar());
     const chips = el('div', 'lib-chips'); main.append(chips);
     const errs = libInfo && libInfo.sync ? Object.entries(libInfo.sync.errors) : [];
     errs.forEach(([d, code]) => main.append(el('div', 'lib-warn', `“${libBaseName(d)}” could not be synced: ${LIB_SCAN_ERR[code] || code}.`)));
@@ -2092,7 +2094,7 @@
       count.textContent = capped && !libFilterCount() ? `${plural(libFolder.total, 'video')}, newest ${items.length.toLocaleString()} shown` : plural(items.length, 'video');
       if (libView.src === 'dir' && libFolder) paintSubfolders(grid, q);
       if (!items.length) grid.appendChild(libEmptyNote(q));
-      fillGrid(grid, items, (v, idx) => buildLibraryCard(v, idx, items));
+      if (libIsTree()) paintLibTree(grid, items); else fillGrid(grid, items, (v, idx) => buildLibraryCard(v, idx, items));
       if (keep) { if (grid._fillTo) grid._fillTo(keep.loaded); grid.scrollTop = keep.scroll; }
       observeGridPreviews(grid);
       if (selVideos.size) paintSelection();
@@ -2146,6 +2148,139 @@
     if (libNoUser) chip('No username', () => { libNoUser = false; });
     if (libFilterCount() > 1) box.appendChild(btn('lib-link', 'Clear all', () => { libClearFilters(); renderListView(); }));
     box.style.display = libFilterCount() ? '' : 'none';
+  }
+
+  // ── "My library" as a tree: folders, sources or tags that fold out, with their videos inside ──
+  const LIB_BY = [['folders', 'Folders'], ['sources', 'Sources'], ['tags', 'Tags'], ['none', 'No groups']];
+  let libBy = 'folders';
+  const libNodeOpen = new Set(), libNodeShown = new Map();      // node key -> unfolded / how many of its videos are drawn
+  try {
+    const t = JSON.parse(localStorage.getItem('sp_lib_tree') || 'null');
+    if (t && LIB_BY.some(x => x[0] === t.by)) libBy = t.by;
+    if (t && Array.isArray(t.open)) t.open.forEach(k => typeof k === 'string' && libNodeOpen.add(k));
+  } catch (_) {}
+  const libSaveTree = () => { try { localStorage.setItem('sp_lib_tree', JSON.stringify({ by: libBy, open: [...libNodeOpen].slice(-400) })); } catch (_) {} };
+  const libIsTree = () => libView.src === 'mine' && libBy !== 'none';
+
+  // node: { key, name, title, icon, path?, tag?, items (its own videos), kids, total (with everything below) }
+  function libFolderNodes(items, prefix) {
+    const roots = new Map(), dirs = (libInfo && libInfo.dirs) || [];
+    const make = path => ({ key: prefix + path, name: libBaseName(path), title: path, icon: 'folder', path, items: [], kidMap: new Map() });
+    items.forEach(v => {
+      const dir = libDirOf(v.path);
+      const root = dirs.filter(d => libUnder(dir, d)).sort((a, b) => b.length - a.length)[0] || dir;      // a video from elsewhere: its own folder
+      let n = roots.get(root);
+      if (!n) roots.set(root, n = make(root));
+      let at = root;
+      dir.slice(root === '/' ? 1 : root.length + 1).split('/').filter(Boolean).forEach(part => {
+        at = (at === '/' ? '' : at) + '/' + part;
+        let k = n.kidMap.get(part);
+        if (!k) n.kidMap.set(part, k = make(at));
+        n = k;
+      });
+      n.items.push(v);
+    });
+    const byName = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+    const finish = (n, isRoot) => {
+      let kids = [...n.kidMap.values()].map(k => finish(k));
+      // a folder that only holds one other folder is shown together with it
+      if (!isRoot && !n.items.length && kids.length === 1) return Object.assign({}, kids[0], { name: n.name + '/' + kids[0].name });
+      n.kids = kids.sort(byName);
+      n.total = n.items.length + kids.reduce((t, k) => t + k.total, 0);
+      return n;
+    };
+    const out = [...roots.values()].map(n => finish(n, true)).sort(byName);
+    const seen = new Map(); out.forEach(n => seen.set(n.name, (seen.get(n.name) || 0) + 1));
+    out.forEach(n => { if (seen.get(n.name) > 1) n.name = libBaseName(libDirOf(n.path)) + '/' + n.name; });
+    return out;
+  }
+  function libTreeNodes(items) {
+    if (libBy === 'folders') return libFolderNodes(items, 'f:');
+    if (libBy === 'sources') {
+      const kinds = [['tg', LIB_SOURCES.tg, 'tg'], ['sync', 'Folders kept in sync', 'sync'], ['hand', 'Added by hand', 'mine'], ['gen', LIB_SOURCES.gen, 'gen']];
+      const of = v => (v.from === 'tg' || v.from === 'gen' ? v.from : libWatchedBy(v.path) ? 'sync' : 'hand');
+      return kinds.map(([k, name, icon]) => {
+        const own = items.filter(v => of(v) === k);
+        return { key: 's:' + k, name, title: name, icon, items: [], kids: own.length ? libFolderNodes(own, 's:' + k + ':') : [], total: own.length };
+      }).filter(n => n.total);
+    }
+    const byId = new Map(items.map((v, i) => [v.id, i])), tagged = new Set();
+    const nodes = groups.map(g => {
+      const own = [...new Set(g.videoIds)].filter(id => byId.has(id)).map(id => byId.get(id)).sort((a, b) => a - b).map(i => items[i]);      // in the order of the page
+      own.forEach(v => tagged.add(v.id));
+      return { key: 't:' + g.id, name: g.name, title: g.name, icon: 'tag', tag: g, items: own, kids: [], total: own.length };
+    }).filter(n => n.total).sort((a, b) => (groupSortOrder === 'count' ? b.total - a.total : 0) || a.name.localeCompare(b.name));
+    const rest = items.filter(v => !tagged.has(v.id));
+    if (rest.length) nodes.push({ key: 't:', name: 'Untagged', title: 'Untagged', icon: 'tag', items: rest, kids: [], total: rest.length });
+    return nodes;
+  }
+
+  function paintLibTree(grid, items) {
+    const nodes = libTreeNodes(items);
+    // few results of a search or filter, or a single group: show them without a click
+    const auto = (listQuery.trim() || libFilterCount()) && items.length <= 60;
+    const isOpen = n => auto ? !libNodeOpen.has('-' + n.key) : libNodeOpen.has(n.key) || (nodes.length === 1 && n === nodes[0] && !libNodeOpen.has('-' + n.key));
+    const first = isMobilePlayer() ? 12 : 24;
+    const watch = box => { if (grid._spIO) box.querySelectorAll('.preview-cover').forEach(c => grid._spIO.observe(c)); if (selVideos.size) paintSelection(); };
+
+    const draw = (n, depth, parent) => {
+      const box = el('div', 'lib-node'), inner = el('div', 'lib-node');
+      const row = el('div', 'lib-node-row'); row.style.setProperty('--depth', depth);
+      const main = btn('lib-node-main', '', () => toggle(), n.title);
+      const arrow = el('span', 'lib-node-arrow');
+      const icon = el('span', 'lib-node-icon'); icon.innerHTML = libIcon(n.icon, 18);
+      main.append(arrow, icon, el('span', 'lib-node-name', n.name), el('span', 'lib-node-count', n.total.toLocaleString()));
+      row.appendChild(main);
+      const all = () => { const out = [], add = k => { out.push(...k.items); k.kids.forEach(add); }; add(n); return out; };
+      if (selMode) row.appendChild(btn('lib-link', 'Select all', () => { all().forEach(v => selVideos.add(v.videoPath)); paintSelection(); }));
+      if (n.path && libInfo && libInfo.dirs.some(d => libUnder(n.path, d))) row.appendChild(btn('lib-link', 'Open', () => libOpenFolder(n.path), 'Open this folder, with the videos that are not in your library too'));
+      if (n.tag) row.appendChild(btn('lib-more', '⋯', e => libMenu(e.currentTarget, jellyfinItems(n.tag)), 'More'));
+      box.append(row, inner);
+      parent.appendChild(box);
+
+      const videos = () => {
+        const list = el('div', 'lib-node'), more = el('div', 'lib-node-more');
+        inner.append(list, more);
+        let at = 0;
+        const add = to => {
+          const part = el('div', 'lib-node');
+          for (; at < Math.min(to, n.items.length); at++) part.appendChild(buildLibraryCard(n.items[at], at, n.items));
+          list.appendChild(part); watch(part);
+          more.innerHTML = '';
+          if (at < n.items.length) more.appendChild(btn('lib-link', `Show more (${(n.items.length - at).toLocaleString()} left)`, () => { libNodeShown.set(n.key, at + 120); add(at + 120); }));
+          more.style.display = at < n.items.length ? '' : 'none';
+        };
+        add(libNodeShown.get(n.key) || first);
+      };
+      const paint = open => {
+        arrow.textContent = open ? '▾' : '▸';
+        main.setAttribute('aria-expanded', String(open));
+        inner.querySelectorAll('.preview-cover').forEach(c => { if (grid._spIO) grid._spIO.unobserve(c); c._spVisible = c._spHover = false; syncCoverPlayback(c); });
+        inner.innerHTML = '';
+        if (!open) return;
+        n.kids.forEach(k => draw(k, depth + 1, inner));
+        if (n.items.length) videos();
+      };
+      let open = isOpen(n);
+      const toggle = () => {
+        open = !open;
+        // "-key" remembers that something which opens by itself was folded
+        if (open) { libNodeOpen.delete('-' + n.key); if (!auto) libNodeOpen.add(n.key); } else { libNodeOpen.delete(n.key); if (auto || nodes.length === 1) libNodeOpen.add('-' + n.key); libNodeShown.delete(n.key); }
+        libSaveTree(); paint(open);
+      };
+      paint(open);
+    };
+    nodes.forEach(n => draw(n, 0, grid));
+  }
+  function buildTreeBar() {
+    const bar = el('div', 'lib-folder-bar'), seg = el('div', 'list-scope');
+    LIB_BY.forEach(([k, label]) => {
+      const b = btn('list-scope-btn' + (libBy === k ? ' on' : ''), label, () => { if (libBy === k) return; libBy = k; libSaveTree(); renderListView(); });
+      b.setAttribute('aria-pressed', String(libBy === k)); seg.appendChild(b);
+    });
+    bar.append(el('span', 'lib-folder-note', 'Group by'), seg);
+    if (libBy !== 'none') bar.append(btn('set-btn lib-add-btn', 'Fold all', () => { libNodeOpen.clear(); libNodeShown.clear(); libSaveTree(); renderListView(); }));
+    return bar;
   }
 
   // ── The bar of an open folder ──
@@ -4199,7 +4334,7 @@
   let recentsGridBuilt     = false; // true once grid has been populated
 
   // ── Mobile tab state ───────────────────────────────────────────────────────
-  let activeMobileTab = 'home';    // the phone app opens on the Home feed (see showDefaultStarsView)
+  let activeMobileTab = 'favs';    // the phone app opens on the Library (see showDefaultView)
 
   function updateMobileNavActive() {
     document.querySelectorAll('#sp-mobile-nav .sp-nav-btn').forEach(btn => {
@@ -4249,10 +4384,10 @@
       hideRecentsView();
       showAutotagTab();
     } else {
-      // favs: the Archive tab (Likes, Favorites, Following, Library)
+      // favs: the Library tab (Library, Likes, Favorites, Following)
       if (playerOpen) closePlayer();
       hideRecentsView();
-      showListTab(listTabKind || 'bookmarked');
+      showListTab(listTabKind || 'library');
     }
   }
 
@@ -4341,10 +4476,10 @@
     const nav = document.createElement('div');
     nav.id = 'sp-mobile-nav';
     const tabs = [
+      { id: 'favs',    label: 'Library', svg: LIB_ICON.mine },
       { id: 'home',    label: 'Home',    svg: '<path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/>' },
       { id: 'stars',   label: 'Stars',   svg: '<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z"/>' },
       { id: 'recents', label: 'Recents', svg: '<path d="M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zm4.24 16L11 13.5V7h1.5v5.87l4.75 2.82-1.01 1.74z"/>' },
-      { id: 'favs',    label: 'Archive',    svg: '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>' },
       { id: 'scout',   label: 'For You', svg: '<path d="M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z"/>' },
       { id: 'review',  label: 'Review',  svg: '<path d="M9 16.2L4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z"/>' },
     ];
@@ -9223,8 +9358,7 @@ render();
       createMobileNav();
       injectCastNavBtn();
       setupMobileSwipe();
-      // Show loading overlay immediately, then open player
-      showDefaultStarsView();
+      showDefaultView();
     } else {
       const nav = document.querySelector('nav');
       if (nav) new MutationObserver(injectNavTabs).observe(nav, { childList: true });
@@ -9234,21 +9368,21 @@ render();
       startTvPoll();
       injectNavTabs();
       ensureArchiveDb();
-      showDefaultStarsView();
+      showDefaultView();
     }
   }
 
-  // Desktop opens on the Stars page. Wait for the app's <main> so the view can be inserted next to it.
+  // kashibox opens on the Library. Wait for the app's <main> so the view can be inserted next to it.
   let defaultViewShown = false;
-  function showDefaultStarsView(tries = 0) {
+  function showDefaultView(tries = 0) {
     if (defaultViewShown) return;
     if (!document.querySelector('main') || (!isMobilePlayer() && !document.querySelector('nav .stars-tab'))) {
-      if (tries < 50) setTimeout(() => showDefaultStarsView(tries + 1), 100);
+      if (tries < 50) setTimeout(() => showDefaultView(tries + 1), 100);
       return;
     }
     defaultViewShown = true;
-    if (isMobilePlayer()) { setMobileTab('home'); return; }
-    if (!starsTabActive && !logTabActive && !autotagTabActive && !scoutTabActive && !activeAuthorId) showStarsTab();
+    if (isMobilePlayer()) { setMobileTab('favs'); return; }
+    if (!listTabKind && !settingsTabActive && !starsTabActive && !logTabActive && !autotagTabActive && !scoutTabActive && !activeAuthorId) showListTab('library');
   }
 
   // ── Expose live API for pop-out windows ──────────────────────────────────
@@ -9576,6 +9710,7 @@ render();
       .sp-sr-id { font-family: ui-monospace, Menlo, monospace; font-weight: 500; font-size: 12px; }
       .sp-sr-sub { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9a9a9a; }
       .sp-sr-count { margin-left: auto; color: #8a8a8a; font-size: 12px; white-space: nowrap; }
+      nav .library-tab { order: -2; }
       nav .stars-tab { order: -1; }
       /* the app keeps its own tab marked active underneath; hide that highlight while Stars is showing */
       nav:has(.stars-tab.active) .pressable.active:not(.stars-tab) {
@@ -9929,6 +10064,15 @@ render();
       .lib-link { background: none; border: none; color: #8ab4f8; font: inherit; font-size: 13px; padding: 0; cursor: pointer; }
       .lib-link:hover { text-decoration: underline; }
       .lib-link.pad { text-align: left; padding: 6px 14px; font-size: 12px; }
+      .lib-node { display: contents; }
+      .lib-node-row { grid-column: 1 / -1; margin-block: -4px; display: flex; align-items: center; gap: 10px; min-width: 0; margin-left: calc(var(--depth, 0) * 22px); background: rgba(255,255,255,.06); border-radius: 8px; padding-right: 10px; }
+      .lib-node-row:hover { background: rgba(255,255,255,.11); }
+      .lib-node-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; background: none; border: none; color: #ddd; font-size: 14px; text-align: left; padding: 9px 10px; cursor: pointer; }
+      .lib-node-arrow { width: 12px; color: #999; font-size: 12px; flex-shrink: 0; }
+      .lib-node-icon { display: inline-flex; color: #aaa; flex-shrink: 0; }
+      .lib-node-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .lib-node-count { color: #999; font-size: 12px; flex-shrink: 0; }
+      .lib-node-more { grid-column: 1 / -1; padding: 2px 0 8px; }
       .lib-subs { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
       .lib-sub { display: flex; align-items: center; gap: 10px; min-width: 0; text-align: left; background: rgba(255,255,255,.07); border: 1px solid transparent; border-radius: 8px; color: #ddd; padding: 9px 12px; cursor: pointer; }
       .lib-sub:hover { background: rgba(255,255,255,.14); }
@@ -10742,6 +10886,8 @@ render();
         .lib-twist { width: 30px; font-size: 14px; }
         .lib-side-find, .lib-modal .set-input { font-size: 16px; }
         .lib-subs { grid-template-columns: 1fr 1fr; }
+        .lib-node-row { margin-left: calc(var(--depth, 0) * 12px); }
+        .lib-node-main { padding: 12px 8px; }
         .lib-more { padding: 6px 10px; }
         #sp-lib-modal { align-items: flex-end; }
         .lib-modal, .lib-modal.wide { width: 100%; max-height: 86vh; border-radius: 14px 14px 0 0; padding-bottom: env(safe-area-inset-bottom, 0px); }
