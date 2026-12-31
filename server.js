@@ -855,6 +855,7 @@ http.createServer((req, res) => {
       sendJson(200, Object.assign({ mounts: library.mounts(), sources: library.sourceDirs() }, r));
       return;
     }
+    if (pathname === '/api/library/scan' && req.method === 'GET') return sendJson(200, library.scanState(q.path));      // is a source folder still being counted
     if (pathname === '/api/library/folder' && req.method === 'GET') {
       library.folder(String(q.path || ''), { deep: q.deep === '1', q: q.q, out: q.out === '1', dirsOnly: q.dirs === '1' })
         .then(r => sendJson(r.error ? 404 : 200, r)).catch(() => sendJson(500, { error: 'UNKNOWN' }));

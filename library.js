@@ -96,7 +96,16 @@ function browse(p) {
 // Every video below a source folder (limited depth and count). Asynchronous, so a big folder never blocks the server.
 // A regular file is trusted by its place in the walk (links to folders are not followed); only a linked file is resolved.
 // progress(n) is told how many videos have been found so far.
-async function walk(dir, progress) {
+// known: Map(path -> { s, m }) from the index; those files are not looked at again, so a second look only reads the folders.
+// The disk may be slow and shared with playback: few reads at a time, and only one walk at a time (walkQueue).
+const WALK_READS = 4;
+let walkQueue = Promise.resolve();
+function walk(dir, progress, known) {
+  const run = walkQueue.then(() => walkNow(dir, progress, known));
+  walkQueue = run.catch(() => {});
+  return run;
+}
+async function walkNow(dir, progress, known) {
   const found = [];
   const seen = new Set();
   const go = async (d, depth) => {
@@ -123,13 +132,15 @@ async function walk(dir, progress) {
       const f = found[next++];
       try {
         let p = f.full;
+        const k = !f.link && known && known.get(p);
+        if (k) { out.push({ path: p, rel: path.relative(dir, p), size: k.s, mtime: k.m }); continue; }
         if (f.link) { p = await fs.promises.realpath(f.full); if (PSEUDO.some(x => within(p, x))) continue; }
         const st = await fs.promises.stat(p);
         if (st.isFile()) out.push({ path: p, rel: path.relative(dir, f.full), size: st.size, mtime: Math.round(st.mtimeMs) });
       } catch (_) {}
     }
   };
-  await Promise.all(Array.from({ length: 48 }, worker));
+  await Promise.all(Array.from({ length: WALK_READS }, worker));
   return out;
 }
 
@@ -146,17 +157,31 @@ const toEntry = (d, f) => { const e = { r: path.relative(d, f.full || f.path), s
 
 // Scans in the background (the caller polls listFiles); a failure is kept for the next poll to report, as a code only
 const scanErrors = new Map();
-function startScan(d) {
-  if (scanning.has(d)) return;
-  const st = { found: 0 };
+// What the index knows about the files of a source: Map(path -> entry), only those with a size and a date
+const knownCache = new Map();
+function knownFiles(src) {
+  const entry = loadIndex()[src];
+  if (!entry) return null;
+  const c = knownCache.get(src);
+  if (c && c.entry === entry) return c.map;
+  const map = new Map();
+  for (const f of entry.files) if (!f.p && f.m) map.set(path.join(src, f.r), f);
+  knownCache.set(src, { entry, map });
+  return map;
+}
+// full: look at every file again, also the ones the index knows
+function startScan(d, full) {
+  const now = scanning.get(d);
+  if (now) { if (full && !now.full) now.redo = true; return; }       // a full look asked for meanwhile follows right after
+  const st = { found: 0, full: !!full };
   scanning.set(d, st);
   scanErrors.delete(d);
-  walk(d, n => { st.found = n; }).then(files => {
+  walk(d, n => { st.found = n; }, full ? null : knownFiles(d)).then(files => {
     if (!load().dirs.includes(d)) return;             // the folder was removed meanwhile
     const idx = loadIndex();
     idx[d] = { at: Date.now(), files: files.map(f => toEntry(d, { ...f, full: path.join(d, f.rel) })) };
     saveIndex(idx);
-  }).catch(e => { scanErrors.set(d, (e && e.code) || 'UNKNOWN'); }).finally(() => scanning.delete(d));
+  }).catch(e => { scanErrors.set(d, (e && e.code) || 'UNKNOWN'); }).finally(() => { scanning.delete(d); if (st.redo) startScan(d, true); });
 }
 
 // ── Browsing the source folders ──
@@ -213,7 +238,10 @@ async function folder(p, opts) {
   try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { return { error: (e && e.code) || 'UNKNOWN' }; }
   const lib = load(), meta = loadMeta(), authorOf = authorResolver(meta);
   const idxEntry = loadIndex()[src], counts = countsFor(src);
-  if ((!idxEntry || Date.now() - idxEntry.at > STALE_MS) && !scanErrors.has(src)) startScan(src);
+  // the count is brought up to date once this folder has been read, so the two never compete for the disk
+  const isDue = () => { const e = loadIndex()[src]; return (!e || Date.now() - e.at > STALE_MS) && !scanErrors.has(src) && !scanning.has(src) && load().dirs.includes(src); };
+  const due = isDue();
+  const countLater = () => { if (due) setTimeout(() => { if (isDue()) startScan(src); }, 300).unref(); };
   const inLib = new Map();       // child folder -> videos of it that are in the library
   let inHere = 0;
   for (const x of Object.values(lib.items)) {
@@ -231,10 +259,10 @@ async function folder(p, opts) {
   const own = meta.folders[dir];
   const out = {
     path: dir, source: src, parents, dirs, inLib: inHere, videos: counts ? counts.get(dir) || 0 : null, watch: watchedBy(dir, meta),
-    author: (own && own.author) || '', indexedAt: idxEntry ? idxEntry.at : 0, scanning: scanning.has(src) ? { found: scanning.get(src).found } : null,
+    author: (own && own.author) || '', indexedAt: idxEntry ? idxEntry.at : 0, scanning: scanning.has(src) ? { found: scanning.get(src).found } : due ? { found: 0 } : null,
     scanError: scanErrors.get(src) || null,
   };
-  if (opts.dirsOnly) return out;
+  if (opts.dirsOnly) { countLater(); return out; }
   if (opts.deep) {
     const q = String(opts.q || '').trim().toLowerCase(), pre = dir === src ? '' : path.relative(src, dir) + path.sep;
     let list = ((idxEntry && idxEntry.files) || []).filter(f => (!pre || f.r.startsWith(pre)) && (!q || f.r.slice(pre.length).toLowerCase().includes(q)));
@@ -242,12 +270,16 @@ async function folder(p, opts) {
     out.total = list.length;
     list = list.slice().sort((a, b) => (b.m || 0) - (a.m || 0) || byName(a.r, b.r)).slice(0, DEEP_MAX);
     out.files = list.map(f => fileRow(entryPath(src, f), titleOf(f.r), f.s, f.m || 0, lib.items, authorOf));
+    countLater();
     return out;
   }
   const vids = entries.filter(e => !e.name.startsWith('.') && VIDEO_EXT.test(e.name) && (e.isFile() || e.isSymbolicLink()));
-  const rows = await mapLimit(vids, 48, async e => {
+  const known = knownFiles(src);
+  const rows = await mapLimit(vids, 16, async e => {
     try {
       let f = path.join(dir, e.name);
+      const k = known && !e.isSymbolicLink() && known.get(f);
+      if (k) return fileRow(f, titleOf(e.name), k.s, k.m, lib.items, authorOf);
       if (e.isSymbolicLink()) { f = await fs.promises.realpath(f); if (PSEUDO.some(x => within(f, x)) || !VIDEO_EXT.test(f)) return null; }
       const st = await fs.promises.stat(f);
       return st.isFile() ? fileRow(f, titleOf(e.name), st.size, Math.round(st.mtimeMs), lib.items, authorOf) : null;
@@ -255,7 +287,14 @@ async function folder(p, opts) {
   });
   out.files = rows.filter(Boolean).sort((a, b) => byName(a.title, b.title));
   out.total = out.files.length;
+  countLater();
   return out;
+}
+
+// How far the count of a folder's source is: { scanning: { found } | null }
+function scanState(dir) {
+  const src = sourceOf(String(dir || '')), st = src && scanning.get(src);
+  return { scanning: st ? { found: st.found } : null };
 }
 
 // Scan a source folder again in the background
@@ -263,7 +302,7 @@ function rescan(dir) {
   const d = safe(dir), src = d && sourceOf(d);
   if (!src) return false;
   scanErrors.delete(src);
-  startScan(src);
+  startScan(src, true);
   return true;
 }
 
@@ -324,7 +363,7 @@ function addFiles(files) {
 async function addFolder(dir) {
   const d = safe(dir);
   if (!d || !sourceOf(d)) return null;
-  const files = await walk(d);
+  const files = await walk(d, null, knownFiles(sourceOf(d)));
   files.sort((a, b) => b.mtime - a.mtime);
   const cur = load(), now = Date.now();
   let added = 0;
@@ -379,7 +418,7 @@ function unwatch(dir, drop) {
 async function syncWatched(dir) {
   const d = safe(dir), src = d && sourceOf(d);
   if (!src) throw Object.assign(new Error('gone'), { code: 'ENOENT' });
-  const files = await walk(d);
+  const files = await walk(d, null, knownFiles(src));
   const want = new Set(files.map(f => idFor(f.path)));
   // Off the disk = really gone, not just unreadable for a moment. An empty folder that held videos before looks like a
   // drive that is not mounted, so nothing is taken out then.
@@ -536,7 +575,7 @@ function refreshStats() {
   statsBusy = (async () => {
     const items = Object.entries(load().items);
     let diff = false;
-    await mapLimit(items, 32, async ([id, x]) => {
+    await mapLimit(items, 6, async ([id, x]) => {
       let st;
       try { const f = await fs.promises.stat(x.path); st = { size: f.size, mtime: Math.round(f.mtimeMs), missing: false }; } catch (_) { st = { size: 0, mtime: 0, missing: true }; }
       const old = stats.get(id);
@@ -566,8 +605,8 @@ function list() {
 async function overview(since) {
   load(); loadMeta();
   const fresh = Object.keys(load().items).some(id => !stats.has(id));
-  if (fresh) { await Promise.race([(async () => { if (statsBusy) await statsBusy; await refreshStats(); })(), new Promise(r => setTimeout(r, 3000))]); }   // new items: worth a short wait for their dates and sizes
-  else if (Date.now() - statsAt > 60000) refreshStats().catch(() => {});
+  if (fresh) { await Promise.race([(async () => { if (statsBusy) await statsBusy; await refreshStats(); })(), new Promise(r => setTimeout(r, 3000).unref())]); }   // new items: worth a short wait for their dates and sizes
+  else if (Date.now() - statsAt > (stats.size > 2000 ? 1800000 : 300000)) refreshStats().catch(() => {});
   const sync = { at: syncState.at, running: syncState.running, errors: { ...syncState.errors } };
   const rev = BOOT + '.' + changes;
   if (since && since === rev) return { rev, same: true, sync };
@@ -638,5 +677,5 @@ function coverFor(id) {
   return p;
 }
 
-module.exports = { syncManaged, addGenerated, ROOT, browse, folder, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
+module.exports = { syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
   setAuthor, setFolderAuthor, overview, list, fileFor, coverFor, sourceDirs };
