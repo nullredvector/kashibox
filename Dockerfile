@@ -13,6 +13,7 @@ COPY tv_author.js  ./tv_author.js
 COPY tv_sessions.js ./tv_sessions.js
 COPY library.js    ./library.js
 COPY tg_pins.js    ./tg_pins.js
+COPY jellyfin.js   ./jellyfin.js
 COPY genvideo.js   ./genvideo.js
 COPY gen_jobs.js   ./gen_jobs.js
 COPY scout_store.js ./scout_store.js

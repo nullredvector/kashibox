@@ -677,5 +677,12 @@ function coverFor(id) {
   return p;
 }
 
-module.exports = { syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
+// The usernames of these library videos: Map(id -> name)
+function authorsOf(ids) {
+  const items = load().items, of = authorResolver(loadMeta()), out = new Map();
+  ids.forEach(id => { const p = pathOf(id, items), a = p && of(id, p); if (a) out.set(id, a); });
+  return out;
+}
+
+module.exports = { authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
   setAuthor, setFolderAuthor, overview, list, fileFor, coverFor, sourceDirs };

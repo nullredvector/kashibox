@@ -415,6 +415,49 @@
     return wrap;
   }
 
+  // ── The ⋯ menu of a video, the same everywhere ──
+  // Opens the folder a video is in: a folder of the Library, Likes, Favorites, or the followed account's page
+  function showVideoFolder(id) {
+    if (!LIB_ID.test(id)) {
+      const dir = videoDirFor(id);
+      closeVideoOverlay();
+      if (dir.startsWith('Following/')) {
+        const aid = dir.slice(10), a = _dbCache && _dbCache.authors[aid];
+        showAuthorTab(aid, (a && a.uniqueIds && a.uniqueIds[0]) || aid);
+      } else libReveal({ src: dir === 'Favorites' ? 'bookmarked' : 'likes', dir: '' }, id);
+      return;
+    }
+    const v = libKnown.get(id);
+    if (!v || !v.path) { spToast('That video is not in your Library any more.'); return; }
+    const dir = libDirOf(v.path);
+    const open = () => { closeVideoOverlay(); libReveal({ src: 'dir', dir, deep: false, show: 'all' }, id); };
+    if (libInfo && libInfo.dirs.some(d => libUnder(v.path, d))) { open(); return; }
+    if (!libConfirm('This video\u2019s folder is not in your Library\u2019s list of folders yet. Add it so you can open it?')) return;
+    libPost({ addDir: dir }).then(r => { if (r.error) { spToast(r.error); return null; } return loadLibrary(true).then(open); });
+  }
+  // null when there is nowhere to go (the folder is the one on screen)
+  function videoFolderItem(id) {
+    if (!LIB_ID.test(id)) {
+      const dir = videoDirFor(id);
+      return [dir === 'Likes' ? 'Show in Likes' : dir === 'Favorites' ? 'Show in Favorites' : 'Show in the account\u2019s folder', () => showVideoFolder(id)];
+    }
+    const v = libKnown.get(id);
+    if (!v || !v.path || (listTabKind === 'library' && libView.src === 'dir' && !libView.deep && libView.dir === libDirOf(v.path) && !document.querySelector('.overlay-video'))) return null;
+    return ['Show in its folder', () => showVideoFolder(id)];
+  }
+  function videoMenu(anchor, id, more) {
+    const folder = videoFolderItem(id);
+    libMenu(anchor, [...(folder ? [folder] : []), ['Tags\u2026', () => showBulkTagger([id])],
+      ...(LIB_ID.test(id) ? [['Username\u2026', () => showUsernameDialog({ ids: [id] })]] : []), ...(more || [])]);
+  }
+  // The row under a thumbnail: who it is by, and the ⋯ menu
+  function videoCardRow(id, authorName) {
+    const row = el('div', 'lib-card-row');
+    if (authorName) { const a = el('div', 'stars-grid-author'); setAuthorLink(a, authorName); row.appendChild(a); }
+    row.appendChild(btn('lib-more', '⋯', e => { e.stopPropagation(); videoMenu(e.currentTarget, id); }, 'More'));
+    return row;
+  }
+
   function getVideoIdFromSrc(src) {
     const m = src && src.match(/covers\/(\d+|l[0-9a-f]{12})\.jpg/);
     return m ? m[1] : null;
@@ -1005,6 +1048,7 @@
     hideBtn.innerHTML = HIDE_SVG;
     hideBtn.addEventListener('click', e => { e.stopPropagation(); hideVideo(item.id); closeVideoOverlay(); });
     rightCenter.appendChild(hideBtn);
+    rightCenter.appendChild(btn('overlay-ctrl-btn overlay-more-btn', '⋯', e => { e.stopPropagation(); videoMenu(e.currentTarget, item.id); }, 'More'));
     if (genEnabled) {
       const genBtn = document.createElement('button');
       genBtn.className = 'overlay-ctrl-btn overlay-gen-btn';
@@ -1700,12 +1744,7 @@
     cover.appendChild(img);
     cover.appendChild(buildThumbTools(v.id, v.coverSrc, v.authorName, v.desc));
     card.appendChild(cover);
-    if (v.authorName) {
-      const a = document.createElement('div');
-      a.className = 'stars-grid-author';
-      setAuthorLink(a, v.authorName);
-      card.appendChild(a);
-    }
+    card.appendChild(videoCardRow(v.id, v.authorName));
     if (v.desc) {
       const dsc = document.createElement('div');
       dsc.className = 'stars-grid-desc';
@@ -1821,7 +1860,7 @@
     });
   }
   // The library is read once in the background too, so the names of its videos are known on the other pages
-  setTimeout(() => { loadLibrary().then(ch => { if (ch && starsTabActive && Object.keys(stars).some(id => LIB_ID.test(id))) renderStarsView(); }); }, 1500);
+  setTimeout(() => { jfLoad(); loadLibrary().then(ch => { if (ch && starsTabActive && Object.keys(stars).some(id => LIB_ID.test(id))) renderStarsView(); }); }, 1500);
 
   // usernames given to library videos: lower-case name -> { name, count }
   let libUsersMemo = null;
@@ -1876,6 +1915,25 @@
     else renderListView();
   }
   const libOpenFolder = dir => libGo({ src: 'dir', dir });
+  // Open a source or folder at one video: no filters, scrolled to it, and it lights up for a moment
+  let libRevealId = null;
+  function libReveal(view, id) {
+    libClearFilters(); libRevealId = id;
+    libFolder = null;
+    libGo(view);
+  }
+  function libPaintReveal(grid) {
+    if (!libRevealId || (libView.src === 'dir' && !libFolder)) return;
+    const i = libShown.findIndex(v => v.id === libRevealId);
+    libRevealId = null;
+    if (i < 0) { spToast('That video is not in this folder any more.'); return; }
+    if (grid._fillTo) grid._fillTo(i + 1);
+    const card = grid.querySelectorAll('.stars-grid-card')[i];
+    if (!card) return;
+    card.scrollIntoView({ block: 'center' });
+    card.classList.add('lib-found');
+    setTimeout(() => card.classList.remove('lib-found'), 2600);
+  }
 
   // Read the open folder from the server (nothing to do for the other sources)
   function libLoadFolder() {
@@ -2038,6 +2096,7 @@
       if (keep) { if (grid._fillTo) grid._fillTo(keep.loaded); grid.scrollTop = keep.scroll; }
       observeGridPreviews(grid);
       if (selVideos.size) paintSelection();
+      libPaintReveal(grid);
       libPaintSide = () => { if (sidebar.isConnected) paintLibSidebar(sidebar, libBase, libShown); };
       libPaintSide();
       sidebar.scrollTop = sideScroll;
@@ -2157,6 +2216,48 @@
     m.style.left = Math.max(6, Math.min(r.left, window.innerWidth - m.offsetWidth - 6)) + 'px';
     setTimeout(() => document.addEventListener('pointerdown', function h(e) { if (!m.contains(e.target)) { m.remove(); document.removeEventListener('pointerdown', h, true); } }, true), 0);
   }
+
+  // ── Tags as Jellyfin libraries (the work is done by the server, jellyfin.js) ──
+  const JF_ERR = {
+    NOT_SET_UP: 'Jellyfin is not set up yet: see Settings.', NO_ANSWER: 'Jellyfin did not answer at that address.', KEY_REFUSED: 'Jellyfin did not accept the API key.',
+    STARTING: 'Jellyfin is still starting. Try again in a minute.', NOT_JELLYFIN: 'Something answered at that address, but it is not Jellyfin.',
+    CANNOT_WRITE: 'This server cannot write to the links folder.', NOT_THE_SAME_FOLDER: 'Jellyfin does not see the links folder at that path.',
+    INSIDE_LIBRARY: 'That folder is inside a library Jellyfin already has, so every video would show up there twice. Use a folder outside of it.',
+    NAME_TAKEN: 'Jellyfin already has another library with that name.', EMPTY_TAG: 'That tag has no videos yet.', NO_SUCH_TAG: 'That tag is not there any more.',
+    NO_FILES: 'None of that tag\u2019s videos has a file on this server.', OTHER_DISK: 'That tag\u2019s videos are on a disk Jellyfin cannot see.',
+    SHARED_LIBRARY: 'That library has other folders in it too, so it was left alone. Remove it in Jellyfin.', BAD_URL: 'The address must look like http://server:8096.',
+    BAD_KEY: 'That does not look like an API key.', BAD_PATH: 'Use full paths, starting with /.', IN_USE: 'The folders cannot be changed while there are tag libraries. Remove those first.',
+    NO_TAGS: 'The tags could not be read.', UNREADABLE: 'The Jellyfin settings file on the server is damaged, so it was left alone.', ENOSPC: 'The disk is full.', EACCES: 'This server cannot write to the links folder.', EPERM: 'This server cannot write to the links folder.',
+  };
+  const jfError = code => JF_ERR[code] || 'That did not work (' + code + ').';
+  let jf = null;            // what the server says: { ready, url, hasKey, linkDir, seenAs, tags }
+  const jfLoad = () => fetch('/api/jellyfin', { cache: 'no-store' }).then(r => r.json()).then(d => { if (!d.error) jf = d; return d; }).catch(() => ({ error: 'UNKNOWN' }));
+  const jfPost = body => fetch('/api/jellyfin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    .then(r => r.json()).then(d => { if (d.status) jf = d.status; return d; }).catch(() => ({ error: 'UNKNOWN' }));
+  function jfSummary(r) {
+    const s = [`${plural(r.linked, 'video')}`];
+    if (r.missing) s.push(`${r.missing.toLocaleString()} without a file on the server`);
+    if (r.unreachable) s.push(`${r.unreachable.toLocaleString()} on a disk Jellyfin cannot see`);
+    return s.join(', ');
+  }
+  function jellyfinItems(g) {
+    const t = jf && jf.tags[g.id];
+    if (!t) return [['Make a Jellyfin library', () => jfMake(g)]];
+    return [['Update the Jellyfin library now', () => jfMake(g)], ['Remove the Jellyfin library', () => jfRemove(g.id)]];
+  }
+  function jfMake(g) {
+    if (!jf || !jf.ready) { if (libConfirm('Jellyfin is not set up yet. Open Settings to connect it?')) showSettingsTab(); return; }
+    const had = jf.tags[g.id];
+    if (!had && !libConfirm(`Make a Jellyfin library called \u201c${g.name}\u201d with this tag\u2019s videos? It follows the tag from then on. Everyone who may see all libraries in Jellyfin will see it.`)) return;
+    spToast(had ? 'Updating the library…' : 'Making the library…');
+    jfPost({ make: g.id }).then(r => spToast(r.error ? jfError(r.error) : `Jellyfin library ${r.created ? 'made' : 'up to date'}: ${jfSummary(r)}.`));
+  }
+  function jfRemove(id, done) {
+    const t = jf && jf.tags[id];
+    if (!t || !libConfirm(`Remove the library \u201c${t.library}\u201d from Jellyfin? What was watched in it is forgotten there. The videos and the tag stay.`)) return;
+    jfPost({ remove: id }).then(r => { spToast(r.error ? jfError(r.error) : 'Library removed from Jellyfin.' + (r.kept ? ` ${plural(r.kept, 'video')} stayed in the links folder: no other copy exists.` : '')); if (done) done(); });
+  }
+
   function libSyncNow(b) {
     b.disabled = true; b.textContent = 'Syncing…';
     const tg = settings.tgDb ? fetch('/api/library/tg-sync', { method: 'POST' }).then(r => (r.ok ? r.json() : null)).then(st => (st && st.last) || { error: 'UNKNOWN' }).catch(() => ({ error: 'UNKNOWN' })) : null;
@@ -2206,15 +2307,8 @@
     else if (v.library) row.appendChild(btn('lib-add-user', '+ username', () => showUsernameDialog({ ids: [v.id] })));
     if (v.library) {
       if (!v.inLib) row.appendChild(btn('lib-add-one', '+ Add', e => { e.currentTarget.disabled = true; libEnsure([v.id]).then(() => libReload()); }, 'Add to your library'));
-      row.appendChild(btn('lib-more', '⋯', e => {
-        const inSource = libInfo.dirs.some(d => libUnder(v.path, d)), dir = libDirOf(v.path);
-        libMenu(e.currentTarget, [
-          ['Tags…', () => showBulkTagger([v.id])], ['Username…', () => showUsernameDialog({ ids: [v.id] })],
-          ...(inSource && !(libView.src === 'dir' && libView.dir === dir) ? [['Show in its folder', () => libOpenFolder(dir)]] : []),
-          ...(v.inLib ? [['Remove from library', () => libRemove([v.id])]] : []),
-        ]);
-      }, 'More'));
     }
+    row.appendChild(btn('lib-more', '⋯', e => videoMenu(e.currentTarget, v.id, v.library && v.inLib ? [['Remove from library', () => libRemove([v.id])]] : []), 'More'));
     card.appendChild(row);
     if (v.desc) { const d = el('div', 'stars-grid-desc', v.desc.length > 80 ? v.desc.slice(0, 80) + '…' : v.desc); d.title = v.library ? v.path : v.desc; card.appendChild(d); }
     return card;
@@ -2340,6 +2434,9 @@
     show.forEach(({ g, n: c }) => {
       const on = libGroupIds.has(g.id);
       const it = row({ label: g.name, count: c, active: on, dim: !on && !c, title: g.name + ' (drop videos here to tag them)', go: () => { if (on) libGroupIds.delete(g.id); else { libGroupIds.add(g.id); libUntagged = false; } rerun(); } });
+      const more = btn('lib-tag-more', '⋯', e => { e.stopPropagation(); libMenu(e.currentTarget, jellyfinItems(g)); }, 'More');
+      more.setAttribute('aria-label', 'More for ' + g.name);
+      it.appendChild(more);
       it.addEventListener('dragover', e => { if (libDrag) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; it.classList.add('drop'); } });
       it.addEventListener('dragleave', () => it.classList.remove('drop'));
       it.addEventListener('drop', e => {
@@ -3128,6 +3225,48 @@
     tg.append(tgRow, tgEvery, tgStatus);
     fetch('/api/library/tg-sync', { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).then(st => { if (tgStatus.isConnected && tgStatus.textContent === '') tgShow(st); }).catch(() => {});
 
+    // ── Jellyfin ──
+    const jfs = section('Jellyfin', 'Turn a tag into a Jellyfin library: open the \u22ef next to a tag. The library gets links to the tag\u2019s videos (no copies) and follows the tag. Make an API key in Jellyfin under Dashboard, API Keys; it is kept on this server and never sent to the browser.');
+    const jfIn = (label, placeholder, type) => {
+      const r = el('label', 'set-try jf-row'), i = el('input', 'set-input');
+      i.type = type || 'text'; i.placeholder = placeholder; i.autocomplete = type === 'password' ? 'new-password' : 'off'; i.spellcheck = false;
+      r.append(el('span', 'jf-label', label), i); jfs.appendChild(r);
+      return i;
+    };
+    const jfUrl = jfIn('Address', 'http://192.168.1.10:8096'), jfKey = jfIn('API key', 'Paste the key', 'password');
+    const jfDir = jfIn('Links folder, on this server', '/library2/jellyfin-tags'), jfSeen = jfIn('The same folder, in Jellyfin', '/tags');
+    const jfStatus = el('div', 'set-status'), jfList = el('div', 'jf-list');
+    const jfPaint = () => {
+      jfList.innerHTML = '';
+      if (!jf) return;
+      Object.entries(jf.tags).forEach(([id, t]) => {
+        const g = groups.find(x => x.id === id), l = t.last;
+        const r = el('div', 'jf-item');
+        const text = el('div', 'jf-item-text');
+        text.append(el('div', '', t.library), el('div', 'jf-item-note', (g ? '' : 'The tag was deleted. ') + (!l ? 'Not filled yet.' : (l.ok ? jfSummary(l) : jfError(l.error)) + ' \u00b7 changed ' + scoutAgo(l.at))));
+        r.append(text);
+        if (g) r.append(btn('set-btn', 'Update', () => { jfStatus.textContent = 'Updating…'; jfPost({ make: id }).then(x => { jfStatus.textContent = x.error ? jfError(x.error) : 'Up to date.'; jfPaint(); }); }));
+        r.append(btn('set-btn', 'Remove', () => jfRemove(id, jfPaint)));
+        jfList.appendChild(r);
+      });
+    };
+    const jfShow = () => {
+      if (!jf) return;
+      jfUrl.value = jf.url; jfDir.value = jf.linkDir; jfSeen.value = jf.seenAs; jfKey.value = '';
+      jfKey.placeholder = jf.hasKey ? 'Saved. Paste a new one to replace it' : 'Paste the key';
+      jfPaint();
+    };
+    const jfSave = btn('set-btn', 'Save and test', () => {
+      if (!jfUrl.value.trim() || !jfDir.value.trim() || !jfSeen.value.trim() || !(jfKey.value.trim() || (jf && jf.hasKey && jfUrl.value.trim().replace(/\/+$/, '') === jf.url))) { jfStatus.textContent = 'Fill in all four fields.'; return; }
+      jfSave.disabled = true; jfStatus.textContent = 'Testing…';
+      jfPost({ config: { url: jfUrl.value.trim(), key: jfKey.value.trim(), linkDir: jfDir.value.trim(), seenAs: jfSeen.value.trim() } })
+        .then(r => { if (r.error) return r; jfShow(); return jfPost({ test: true }); })
+        .then(r => { jfStatus.textContent = r.error ? jfError(r.error) : `Connected to Jellyfin ${r.version}. Use the \u22ef next to a tag to make a library.`; })
+        .finally(() => { jfSave.disabled = false; });
+    });
+    jfs.append(jfSave, jfStatus, jfList);
+    jfLoad().then(d => { if (d.error) jfStatus.textContent = jfError(d.error); else if (jfs.isConnected) jfShow(); });
+
     // ── this device ──
     const dev = section('This device');
     const dbgRow = document.createElement('label');
@@ -3358,6 +3497,7 @@
       });
 
       row.appendChild(item);
+      row.appendChild(btn('stars-group-action', '⋯', e => { e.stopPropagation(); libMenu(e.currentTarget, jellyfinItems(g)); }, 'More'));
       row.appendChild(renameBtn);
       row.appendChild(delBtn);
       sidebar.appendChild(row);
@@ -3856,12 +3996,7 @@
     appendLabelBubbles(cover, star.id);
 
     card.appendChild(cover);
-    if (authorName) {
-      const a = document.createElement('div');
-      a.className = 'stars-grid-author';
-      setAuthorLink(a, authorName);
-      card.appendChild(a);
-    }
+    card.appendChild(videoCardRow(star.id, authorName));
     if (desc) {
       const d = document.createElement('div');
       d.className = 'stars-grid-desc';
@@ -6523,6 +6658,7 @@ render();
 
     cover.appendChild(buildThumbTools(v.id, v.coverSrc, v.authorName, v.desc));
     card.appendChild(cover);
+    card.appendChild(videoCardRow(v.id, ''));
 
     if (v.desc) {
       const d = document.createElement('div');
@@ -9813,6 +9949,16 @@ render();
       .lib-add-one + .lib-more { margin-left: 0; }
       .lib-side-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 14px 5px; font-size: 11px; font-weight: 700; letter-spacing: .5px; text-transform: uppercase; color: #8c8c8c; }
       .lib-side-head:first-child { padding-top: 6px; }
+      .lib-tag-more { background: none; border: none; color: #888; font-size: 14px; line-height: 1; padding: 2px 4px; cursor: pointer; flex-shrink: 0; }
+      .lib-tag-more:hover { color: #fff; }
+      .lib-found { outline: 3px solid #8ab4f8; outline-offset: 3px; border-radius: 8px; }
+      .overlay-more-btn { font-size: 22px; line-height: 1; }
+      .jf-row { flex-wrap: wrap; margin-bottom: 8px; }
+      .jf-label { flex: 0 0 210px; color: #ccc; font-size: 14px; }
+      .jf-row .set-input { flex: 1 1 220px; min-width: 0; }
+      .jf-item { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid #383838; font-size: 14px; }
+      .jf-item-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+      .jf-item-note { color: #999; font-size: 12px; margin-top: 2px; }
       .lib-side-add { background: none; border: none; color: #8ab4f8; font-size: 12px; padding: 0; cursor: pointer; }
       .lib-side-row { justify-content: flex-start; gap: 8px; padding: 6px 14px; }
       .lib-side-row:focus-visible { outline: 2px solid #8ab4f8; outline-offset: -2px; }
