@@ -108,6 +108,20 @@ test('an outer folder takes over an inner one; stopping keeps the videos unless 
   assert.ok(fs.existsSync(path.join(src, 'h.mp4')), 'files are never touched');
 });
 
+test('a second look trusts the index for files it knows, "count again" reads them all', async () => {
+  const f = path.join(src, 'a.mp4');
+  await scanned(src);
+  const before = (await library.folder(src)).files.find(x => x.title === 'a').size;
+  fs.writeFileSync(f, 'a longer file than before');
+  library.watch(src); await library.syncFolders(); library.unwatch(src, false);
+  assert.equal((await library.folder(src)).files.find(x => x.title === 'a').size, before);
+  library.rescan(src);
+  assert.ok(library.scanState(src).scanning);
+  await scanned(src);
+  assert.equal(library.scanState(src).scanning, null);
+  assert.equal((await library.folder(src)).files.find(x => x.title === 'a').size, 25);
+});
+
 test('usernames: on a video, on a folder, the nearest wins, and they can be cleared', async () => {
   const a = byTitle('a').id, c = byTitle('c').id, d = byTitle('d').id;
   assert.equal(library.setAuthor([a, 'nope'], ' @some.one '), 1);

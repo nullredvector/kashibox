@@ -1892,8 +1892,25 @@
       d.videosList = d.files.map(libVideo);
       libFolder = d;
       libTree.set(d.path, d.dirs);
-      if (d.scanning) setTimeout(() => { if (seq === libFolderSeq && listTabKind === 'library' && libView.src === 'dir') libLoadFolder().then(() => { if (seq + 1 === libFolderSeq) renderListView(); }); }, 2000);
+      if (d.scanning) libWatchScan(d.path, seq);
     }).catch(() => { if (seq === libFolderSeq) { libFolder = null; libFolderErr = 'the server did not answer'; } });
+  }
+
+  // While a folder is being counted: ask only how far it is, and read the folder again once it is done
+  function libWatchScan(dir, seq) {
+    setTimeout(() => {
+      const here = () => seq === libFolderSeq && listTabKind === 'library' && libView.src === 'dir';
+      if (!here()) return;
+      if (document.hidden) { libWatchScan(dir, seq); return; }
+      fetch('/api/library/scan?path=' + encodeURIComponent(dir), { cache: 'no-store' }).then(r => r.json()).then(d => {
+        if (!here()) return;
+        if (d.scanning) {
+          const note = document.querySelector('.lib-folder-note');
+          if (note) note.textContent = `Reading the folder… ${d.scanning.found.toLocaleString()} videos so far`;
+          libWatchScan(dir, seq);
+        } else libLoadFolder().then(() => { if (listTabKind === 'library' && !selMode && !document.getElementById('sp-lib-modal')) renderListView(); });
+      }).catch(() => libWatchScan(dir, seq));
+    }, 2500);
   }
 
   // The videos of the current source, before any filter
