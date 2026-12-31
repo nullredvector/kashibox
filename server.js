@@ -10,6 +10,7 @@ const tvAuthor = require('./tv_author');
 const tvSessions = require('./tv_sessions');
 const library  = require('./library');
 const tgPins   = require('./tg_pins');
+const jellyfin = require('./jellyfin');
 const genJobs  = require('./gen_jobs');
 const scoutStore = require('./scout_store');
 
@@ -935,6 +936,35 @@ http.createServer((req, res) => {
     res.writeHead(404); res.end('Not found'); return;
   }
 
+  // ── Tags as Jellyfin libraries (jellyfin.js) ──────────────────────────────
+  // GET  /api/jellyfin → { ready, url, hasKey, linkDir, seenAs, tags: { <tag id>: { library, last } } }   (never the key itself)
+  // POST /api/jellyfin { config: { url, key, linkDir, seenAs } } | { test: true } | { make: <tag id> } | { remove: <tag id> }
+  if (pathname === '/api/jellyfin') {
+    const sendJson = (code, obj) => { const b = JSON.stringify(obj); res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(b) }); res.end(b); };
+    const oops = e => sendJson(e && e.code ? 400 : 500, { error: (e && e.code) || 'UNKNOWN' });
+    if (req.method === 'GET') { try { return sendJson(200, jellyfin.status()); } catch (e) { return oops(e); } }
+    if (req.method !== 'POST') { res.writeHead(405); res.end('Method not allowed'); return; }
+    const origin = req.headers['origin'];
+    let sameOrigin = true;
+    if (origin) { try { sameOrigin = new URL(origin).host === req.headers['host']; } catch (_) { sameOrigin = false; } }
+    if (!sameOrigin) return sendJson(403, { error: 'CROSS_ORIGIN' });
+    if (!/^application\/json/i.test(req.headers['content-type'] || '')) return sendJson(415, { error: 'JSON_REQUIRED' });
+    let chunks = [], size = 0;
+    req.on('data', c => { size += c.length; if (size < 20000) chunks.push(c); });
+    req.on('end', () => {
+      let d;
+      try { if (size >= 20000) throw 0; d = JSON.parse(Buffer.concat(chunks).toString()) || {}; } catch (_) { return sendJson(400, { error: 'BAD_REQUEST' }); }
+      Promise.resolve().then(() => {
+        if (d.config && typeof d.config === 'object') { jellyfin.configure(d.config); return {}; }
+        if (d.test === true) return jellyfin.test();
+        if (typeof d.make === 'string') return jellyfin.makeLibrary(d.make);
+        if (typeof d.remove === 'string') return jellyfin.removeLibrary(d.remove);
+        throw Object.assign(new Error('bad'), { code: 'BAD_REQUEST' });
+      }).then(r => sendJson(200, Object.assign({ ok: true }, r, { status: jellyfin.status() })), oops);
+    });
+    return;
+  }
+
   // ── Settings API ───────────────────────────────────────────────────────────
   if (pathname === '/api/settings') {
     if (req.method === 'GET') {
@@ -984,6 +1014,8 @@ http.createServer((req, res) => {
   if (!filePath.startsWith(path.resolve(ARCHIVE_DIR))) {
     res.writeHead(403); res.end('Forbidden'); return;
   }
+  // jellyfin.json holds an API key (case does not matter on some disks)
+  if (/^jellyfin\.json/i.test(path.basename(filePath))) { res.writeHead(404); res.end('Not found'); return; }
 
   serveFile(req, res, filePath);
-}).listen(PORT, () => { console.log(`[starplayer] listening on http://localhost:${PORT}`); tgPins.start(); library.start(() => (dbStars.loadSettings().libScanMin || 10) * 60 * 1000); });
+}).listen(PORT, () => { console.log(`[starplayer] listening on http://localhost:${PORT}`); tgPins.start(); jellyfin.start(); library.start(() => (dbStars.loadSettings().libScanMin || 10) * 60 * 1000); });

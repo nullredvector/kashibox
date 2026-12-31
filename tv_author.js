@@ -248,4 +248,17 @@ function parseVideoPath(videoPath) {
   return m ? { id: m[2], coverSrc: coverFor(videoPath).replace(/^\//, '') } : null;
 }
 
-module.exports = { authorFeed, labelFor, parseVideoPath, shuffled, jpegSize, wideCached, wideWithin, warmWide };
+// Where a video's file is -> a function id -> { file, name } | null (jellyfin.js links the files of a tag). A video that no list
+// places is looked for where the page looks: in Likes.
+function locate(archiveDir) {
+  let idx;
+  try { idx = build(archiveDir); } catch (_) { return () => null; }
+  if (!idx.dirOf) { idx.dirOf = new Map(); idx.byAuthor.forEach(list => list.forEach(e => idx.dirOf.set(e.id, e.dir))); }
+  return id => {
+    const aid = idx.authorOf.get(id);
+    if (!aid) return null;
+    return { file: path.join(archiveDir, 'data', idx.dirOf.get(id) || 'Likes', 'videos', id + '.mp4'), name: idx.nameOf.get(aid) || '' };
+  };
+}
+
+module.exports = { locate, authorFeed, labelFor, parseVideoPath, shuffled, jpegSize, wideCached, wideWithin, warmWide };
