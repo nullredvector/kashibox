@@ -810,10 +810,11 @@ http.createServer((req, res) => {
   }
 
   // ── Library: videos from folders anywhere in the container ────────────────
-  // GET  /api/library                      → { root, dirs, items: [{ id, title, added, size, missing }] }
-  // GET  /api/library/browse?path=         → the folders below a folder under the root (Settings picker)
-  // GET  /api/library/files?dir=[&refresh=1] → the videos of one chosen source folder from its saved index (refresh=1 scans the disk again), each marked added or not
-  // POST /api/library { addDir | removeDir | addFiles: [paths] | remove: [ids] }
+  // GET  /api/library[?rev=]               → { rev, dirs, watch, sync, items: [{ id, title, path, added, size, mtime, missing, from, author }] } | { rev, same: true }
+  // GET  /api/library/browse?path=         → the folders below any folder of the container (the folder picker), and what is mounted
+  // GET  /api/library/folder?path=[&deep=1&q=&out=1 | &dirs=1] → one folder of a source: subfolders and videos (deep: everything below it)
+  // POST /api/library { addDir, watch? | removeDir | addFiles: [paths] | addFolder | remove: [ids] | watch | unwatch, drop? | rescan | sync
+  //                     | setAuthor: { ids, name } | setFolderAuthor: { path, name } }
   // GET  /api/library/videos/<id>.mp4, /api/library/covers/<id>.jpg → the media, by id (never by path)
   // Nothing is ever deleted from disk; "remove" only takes a video out of the library.
   if (pathname.startsWith('/api/library')) {
@@ -845,21 +846,18 @@ http.createServer((req, res) => {
       return;
     }
     if (pathname === '/api/library' && req.method === 'GET') {
-      sendJson(200, { root: library.ROOT, dirs: library.sourceDirs(), items: library.list() });
+      library.overview(String(q.rev || '')).then(r => sendJson(200, r)).catch(() => sendJson(500, { error: 'UNKNOWN' }));
       return;
     }
     if (pathname === '/api/library/browse' && req.method === 'GET') {
       const r = library.browse(String(q.path || ''));
       if (!r) return sendJson(404, { error: 'That folder cannot be read' });
-      sendJson(200, r);
+      sendJson(200, Object.assign({ mounts: library.mounts(), sources: library.sourceDirs() }, r));
       return;
     }
-    if (pathname === '/api/library/files' && req.method === 'GET') {
-      library.listFiles(String(q.dir || ''), q.refresh === '1').then(r => {
-        if (r.error) return sendJson(404, { error: r.error });
-        if (r.scanning) return sendJson(202, { scanning: true, found: r.found });
-        sendJson(200, { files: r.files, indexedAt: r.indexedAt });
-      }).catch(() => sendJson(500, { error: 'UNKNOWN' }));
+    if (pathname === '/api/library/folder' && req.method === 'GET') {
+      library.folder(String(q.path || ''), { deep: q.deep === '1', q: q.q, out: q.out === '1', dirsOnly: q.dirs === '1' })
+        .then(r => sendJson(r.error ? 404 : 200, r)).catch(() => sendJson(500, { error: 'UNKNOWN' }));
       return;
     }
     if (pathname === '/api/library' && req.method === 'POST') {
@@ -878,7 +876,8 @@ http.createServer((req, res) => {
         const strs = a => Array.isArray(a) && a.every(x => typeof x === 'string');
         try {
           if (d.addDir !== undefined) {
-            if (typeof d.addDir !== 'string' || !library.addDir(d.addDir)) return sendJson(400, { error: 'That folder cannot be used' });
+            if (typeof d.addDir !== 'string' || path.resolve(d.addDir) === library.ROOT || !library.addDir(d.addDir)) return sendJson(400, { error: 'That folder cannot be used' });
+            if (d.watch === true && library.watch(d.addDir)) library.syncFolders().catch(() => {});
             return sendJson(200, { ok: true, dirs: library.sourceDirs() });
           }
           if (d.removeDir !== undefined) {
@@ -890,11 +889,44 @@ http.createServer((req, res) => {
             if (!strs(d.addFiles)) return sendJson(400, { error: 'addFiles must be a list of paths' });
             return sendJson(200, { ok: true, added: library.addFiles(d.addFiles) });
           }
+          if (d.addFolder !== undefined) {
+            if (typeof d.addFolder !== 'string') return sendJson(400, { error: 'Invalid request' });
+            library.addFolder(d.addFolder).then(n => (n === null ? sendJson(400, { error: 'That folder cannot be used' }) : sendJson(200, { ok: true, added: n })))
+              .catch(() => sendJson(500, { error: 'That folder could not be read' }));
+            return;
+          }
+          if (d.watch !== undefined) {
+            if (typeof d.watch !== 'string' || !library.watch(d.watch)) return sendJson(400, { error: 'That folder cannot be used' });
+            library.syncFolders().catch(() => {});
+            return sendJson(200, { ok: true });
+          }
+          if (d.unwatch !== undefined) {
+            if (typeof d.unwatch !== 'string') return sendJson(400, { error: 'Invalid request' });
+            return sendJson(200, { ok: true, videos: library.unwatch(d.unwatch, d.drop === true) });
+          }
+          if (d.rescan !== undefined) {
+            if (typeof d.rescan !== 'string' || !library.rescan(d.rescan)) return sendJson(400, { error: 'That folder cannot be used' });
+            return sendJson(200, { ok: true });
+          }
+          if (d.sync === true) {
+            library.syncFolders().then(r => sendJson(200, { ok: true, added: r.added, removed: r.removed })).catch(() => sendJson(500, { error: 'could not sync' }));
+            return;
+          }
+          if (d.setAuthor !== undefined) {
+            const a = d.setAuthor;
+            const n = a && strs(a.ids) && typeof a.name === 'string' ? library.setAuthor(a.ids, a.name) : null;
+            return n === null ? sendJson(400, { error: 'That username cannot be used' }) : sendJson(200, { ok: true, videos: n });
+          }
+          if (d.setFolderAuthor !== undefined) {
+            const a = d.setFolderAuthor;
+            const n = a && typeof a.path === 'string' && typeof a.name === 'string' ? library.setFolderAuthor(a.path, a.name) : null;
+            return n === null ? sendJson(400, { error: 'That username cannot be used' }) : sendJson(200, { ok: true });
+          }
           if (d.remove !== undefined) {
             if (!strs(d.remove)) return sendJson(400, { error: 'remove must be a list of ids' });
             return sendJson(200, { ok: true, removed: library.removeItems(d.remove) });
           }
-        } catch (_) { return sendJson(500, { error: 'could not save' }); }
+        } catch (e) { return sendJson(500, { error: e && e.code === 'UNREADABLE' ? 'The library file on the server is damaged, so it was left alone.' : 'The server could not save that.' }); }
         sendJson(400, { error: 'Invalid request' });
       });
       return;
@@ -953,4 +985,4 @@ http.createServer((req, res) => {
   }
 
   serveFile(req, res, filePath);
-}).listen(PORT, () => { console.log(`[starplayer] listening on http://localhost:${PORT}`); tgPins.start(); });
+}).listen(PORT, () => { console.log(`[starplayer] listening on http://localhost:${PORT}`); tgPins.start(); library.start(() => (dbStars.loadSettings().libScanMin || 10) * 60 * 1000); });
