@@ -11,6 +11,7 @@ const tvSessions = require('./tv_sessions');
 const library  = require('./library');
 const tgPins   = require('./tg_pins');
 const jellyfin = require('./jellyfin');
+const iina     = require('./iina');
 const genJobs  = require('./gen_jobs');
 const scoutStore = require('./scout_store');
 
@@ -672,6 +673,38 @@ http.createServer((req, res) => {
       Promise.resolve().then(() => done(m)).catch(() => { if (!res.headersSent) tvJson(400, { error: 'Invalid request' }); });
     });
   };
+
+  // ── The IINA plugin (iina.js, tools/iina-plugin) ──
+  // POST /api/iina/video { f, size, star? | tag?, on? | hide? | add? } → what is set on the video IINA is playing (after the change)
+  // POST /api/iina/list { origin, items: [{ path, title }] } → { url } of a playlist; GET /api/iina/list/<token>.m3u8
+  // GET  /api/iina/stamp → changes with every star, tag and hidden video; GET /api/iina/kashibox.iinaplgz → the plugin
+  if (pathname.startsWith('/api/iina/')) {
+    const oops = e => tvJson(e && e.code && /^[A-Z_]+$/.test(e.code) ? 400 : 500, { error: (e && e.code) || 'UNKNOWN' });
+    if (pathname === '/api/iina/video' && req.method === 'POST') {
+      tvBody(20000, m => { try { tvJson(200, ['star', 'tag', 'hide', 'add'].some(k => m[k] !== undefined) ? iina.change(m) : iina.describe(iina.find(m.f, m.size))); } catch (e) { oops(e); } });
+      return;
+    }
+    if (pathname === '/api/iina/list' && req.method === 'POST') {
+      tvBody(2e6, m => {
+        let ok = false;
+        try { const o = new URL(m.origin); ok = /^https?:$/.test(o.protocol) && o.host === req.headers['host'] && o.origin === m.origin; } catch (_) {}
+        try { if (!ok) throw Object.assign(new Error('bad'), { code: 'BAD_REQUEST' }); tvJson(200, { url: iina.makeList(m.origin, m.items) }); } catch (e) { oops(e); }
+      });
+      return;
+    }
+    const lm = /^\/api\/iina\/list\/([0-9a-f]{18})\.m3u8$/.exec(pathname);
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const send = (type, b, more) => { res.writeHead(200, Object.assign({ 'Content-Type': type, 'Cache-Control': 'no-store', 'Content-Length': Buffer.byteLength(b) }, more)); res.end(req.method === 'HEAD' ? undefined : b); };
+      if (lm && iina.getList(lm[1])) return send('audio/x-mpegurl; charset=utf-8', iina.getList(lm[1]));
+      if (pathname === '/api/iina/stamp') return tvJson(200, { stamp: iina.stamp() });
+      if (pathname === '/api/iina/kashibox.iinaplgz') {
+        const https = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
+        try { return send('application/octet-stream', iina.plugin((https ? 'https://' : 'http://') + String(req.headers['host'] || '').replace(/[^\w.:\-[\]]/g, '')), { 'Content-Disposition': 'attachment; filename="kashibox.iinaplgz"' }); } catch (e) { return oops(e); }
+      }
+    }
+    res.writeHead(404); res.end('Not found');
+    return;
+  }
 
   // Which of these videos are starred? (?v=/data/Likes/videos/1.mp4&v=...)
   if (pathname === '/api/tv/starred' && req.method === 'GET') {

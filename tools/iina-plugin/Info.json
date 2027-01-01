@@ -1,0 +1,12 @@
+{
+  "name": "kashibox",
+  "identifier": "io.kashibox.iina",
+  "version": "1.0.0",
+  "description": "Star, tag and hide the video you are watching in your kashibox.",
+  "author": { "name": "kashibox" },
+  "entry": "main.js",
+  "preferencesPage": "pref.html",
+  "preferenceDefaults": { "server": "", "buttons": true },
+  "permissions": ["network-request", "show-osd", "video-overlay"],
+  "allowedDomains": ["*"]
+}
