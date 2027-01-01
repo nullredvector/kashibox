@@ -682,11 +682,35 @@ function coverFor(id) {
 }
 
 // The usernames of these library videos: Map(id -> name)
+// The file of the library, or of one of its source folders, that is this one seen from another computer: same name, same size, and
+// the longest matching end of the path. null when none fits, or when two fit equally well.
+function findLike(p, size) {
+  const parts = x => x.normalize('NFC').split(path.sep).filter(Boolean).reverse();
+  const want = parts(p), tail = path.sep + want[0], cand = new Set();
+  if (!want.length || !VIDEO_EXT.test(want[0])) return null;
+  const add = f => { if (f.endsWith(want[0]) || f.normalize('NFC').endsWith(tail)) cand.add(f); };
+  for (const x of Object.values(load().items)) add(x.path);
+  const idx = loadIndex();
+  for (const d of sourceDirs()) for (const f of (idx[d] && idx[d].files) || []) add(entryPath(d, f));
+  let best = null, score = 0, tie = false;
+  for (const f of cand) {
+    const have = parts(f);
+    let n = 0;
+    while (n < want.length && n < have.length && want[n] === have[n]) n++;
+    if (!n || (!size && n < 2) || n < score) continue;
+    const r = safe(f);
+    try { if (!r || (size && fs.statSync(r).size !== size)) continue; } catch (_) { continue; }
+    if (n === score) tie = true; else { best = r; score = n; tie = false; }
+  }
+  return tie ? null : best;
+}
+const has = id => ID_RE.test(id) && !!load().items[id];
+
 function authorsOf(ids) {
   const items = load().items, of = authorResolver(loadMeta()), out = new Map();
   ids.forEach(id => { const p = pathOf(id, items), a = p && of(id, p); if (a) out.set(id, a); });
   return out;
 }
 
-module.exports = { LINKS_MARK, authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
+module.exports = { findLike, has, idOf: idFor, LINKS_MARK, authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
   setAuthor, setFolderAuthor, overview, list, fileFor, coverFor, sourceDirs };

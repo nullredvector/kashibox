@@ -1,0 +1,96 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  /* IINA asks this page about every click: only elements with data-clickable take it, the rest goes to the player.
+     So everything inside a button must let the pointer through, and faded things must not be hit at all. */
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font: 13px -apple-system, sans-serif; color: #fff; user-select: none; cursor: default; }
+  [data-clickable] * { pointer-events: none; }
+  #list, #list *, #find { pointer-events: auto; }
+  #find { margin: 8px 8px 2px; padding: 6px 8px; border: 1px solid rgba(255,255,255,.2); border-radius: 6px; background: rgba(0,0,0,.35); color: #fff; font: inherit; outline: none; user-select: text; }
+  #find:focus { border-color: #8ab4f8; }
+  #list button * { pointer-events: none; }
+  .f { transition: opacity .2s, visibility .2s; }
+  body.idle .f { opacity: 0; visibility: hidden; }
+  [hidden] { display: none !important; }
+  #rail { position: absolute; right: 14px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 9px; }
+  #rail button { width: 40px; height: 40px; border: 0; border-radius: 50%; background: rgba(20,20,22,.72); color: #fff; padding: 0; display: flex; align-items: center; justify-content: center; }
+  #rail button:hover { background: rgba(70,70,76,.92); }
+  #rail svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  #star.on { color: #ffd54a; } #star.on svg { fill: currentColor; }
+  #tag.on, #hide.on { color: #8ab4f8; }
+  #info { position: absolute; left: 16px; bottom: 96px; max-width: 60%; text-shadow: 0 0 4px #000, 0 1px 2px #000; pointer-events: none; }
+  #who { font-size: 15px; font-weight: 500; } #where { margin-top: 2px; }
+  #panel { position: absolute; right: 64px; top: max(40px, calc(50% - 170px)); width: 230px; max-width: calc(100vw - 76px); max-height: min(420px, calc(100% - 80px)); display: flex; flex-direction: column; background: rgba(28,28,31,.96); border-radius: 11px; overflow: hidden; }
+  #list { overflow-y: auto; padding: 6px; }
+  #list button { display: flex; width: 100%; gap: 8px; align-items: center; border: 0; background: none; color: #fff; font: inherit; text-align: left; padding: 6px 8px; border-radius: 6px; }
+  #list button:hover { background: rgba(255,255,255,.14); }
+  #list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #list i { width: 14px; flex: none; font-style: normal; color: #8ab4f8; }
+  #list p { margin: 8px; opacity: .7; }
+</style>
+<body class="idle">
+<div id="info" class="f" hidden><div id="who"></div><div id="where"></div></div>
+<div id="panel" class="f" data-clickable hidden><input id="find" data-clickable placeholder="Find a tag" autocomplete="off" spellcheck="false"><div id="list" data-clickable></div></div>
+<div id="rail" class="f" hidden>
+  <button id="add" data-clickable title="Add to your library"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+  <button id="star" data-clickable title="Star (⌥S)"><svg viewBox="0 0 24 24"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2L12 17.3 6.4 20.2l1.1-6.2L3 9.6l6.2-.9z"/></svg></button>
+  <button id="tag" data-clickable title="Tags (⌥T)"><svg viewBox="0 0 24 24"><path d="M3 11V4a1 1 0 0 1 1-1h7l10 10-8 8z"/><path d="M7.5 7.5h.01"/></svg></button>
+  <button id="hide" data-clickable title="Hide, play next (⌥H)"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.1A9.8 9.8 0 0 1 12 6c6 0 9.5 6 9.5 6a17 17 0 0 1-2.6 3.3M6.6 6.7C4 8.4 2.5 12 2.5 12S6 18 12 18a9 9 0 0 0 4-.9M9.9 10a3 3 0 0 0 4.2 4.2"/></svg></button>
+  <button id="show" data-clickable title="Show in kashibox (⌥K)"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+</div>
+<script>
+  const $ = id => document.getElementById(id), body = document.body, send = (what, id) => iina.postMessage('do', { what, id });
+  let v = null, timer = 0, order = [];
+  const open = () => !$('panel').hidden;
+  function wake() {
+    body.classList.remove('idle');
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (!open()) body.classList.add('idle'); }, 2500);
+  }
+  addEventListener('mousemove', wake);
+  document.addEventListener('mouseleave', () => { clearTimeout(timer); if (!open()) body.classList.add('idle'); else timer = setTimeout(() => panel(false), 4000); });
+  function panel(on) {
+    if (on) order = [...v.tags || []].sort((a, b) => b.on - a.on).map(t => t.id);      // set ones first, and they stay put while you pick
+    $('panel').hidden = !on; $('find').value = ''; if (!on) $('find').blur();
+    $('find').hidden = order.length < 10;
+    paint(); wake();
+  }
+  function paint() {
+    const known = !!v && v.known, ok = known || (!!v && v.addable);
+    $('rail').hidden = !ok; $('info').hidden = !ok;
+    if (!ok) { $('panel').hidden = true; return; }
+    $('add').hidden = known;
+    ['star', 'tag', 'hide', 'show'].forEach(k => { $(k).hidden = !known; });
+    const on = (v.tags || []).filter(t => t.on);
+    $('star').className = v.starred ? 'on' : ''; $('hide').className = v.hidden ? 'on' : ''; $('tag').className = on.length ? 'on' : '';
+    $('who').textContent = v.username ? '@' + v.username : '';
+    $('where').textContent = [known ? v.where : 'Not in your library yet', ...on.map(t => t.name)].filter(Boolean).join(' · ');
+    if (!open()) return;
+    const at = $('list').scrollTop, by = new Map((v.tags || []).map(t => [t.id, t]));
+    $('list').textContent = '';
+    const q = $('find').value.trim().toLowerCase();
+    order.map(id => by.get(id)).filter(t => t && (!q || t.name.toLowerCase().includes(q))).forEach(t => {
+      const b = document.createElement('button'), i = document.createElement('i'), s = document.createElement('span');
+      b.dataset.clickable = ''; i.textContent = t.on ? '✓' : ''; s.textContent = t.name;
+      b.append(i, s); b.addEventListener('click', () => send('tag', t.id));
+      $('list').append(b);
+    });
+    if (!order.length) { const p = document.createElement('p'); p.dataset.clickable = ''; p.textContent = 'No tags yet. Make one in kashibox.'; $('list').append(p); }
+    $('list').scrollTop = at;
+  }
+  ['star', 'hide', 'show', 'add'].forEach(k => $(k).addEventListener('click', () => send(k)));
+  $('find').addEventListener('input', paint);
+  $('find').addEventListener('keydown', e => { e.stopPropagation(); if (e.key === 'Escape') panel(false); if (e.key === 'Enter') { const b = $('list').querySelector('button'); if (b && $('find').value.trim()) { b.click(); $('find').select(); } } });
+  let tagAt = 0;
+  $('tag').addEventListener('click', () => { if (Date.now() - tagAt < 300) return; tagAt = Date.now(); panel(!open()); });
+  iina.onMessage('state', d => {
+    const same = v && d.v && v.id === d.v.id;
+    v = d.v; body.hidden = d.buttons === false && !open();
+    if (!same) $('panel').hidden = true;
+    paint();
+    if (!same && v) wake();
+  });
+  iina.onMessage('wake', wake);
+  iina.onMessage('tags', () => { if (!v || !v.known) return; body.hidden = false; panel(!open()); });
+  iina.postMessage('ready', {});
+</script>

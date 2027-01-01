@@ -117,6 +117,7 @@
     saveStarsLocal(); saveGroupsLocal(); saveLevelsLocal();
     serverRev = rev;
     baseSnap = JSON.stringify({ stars: serverData.stars || {}, groups: serverData.groups || [], levels: serverData.levels || {} });
+    refreshToolButtons();
     if (starsTabActive) renderStarsView();
     if (typeof autotagTabActive !== 'undefined' && autotagTabActive) renderAutotagView();
     if (typeof listTabKind !== 'undefined' && listTabKind === 'library' && !selMode && !document.getElementById('sp-lib-modal')) renderListView();
@@ -185,6 +186,22 @@
   }
   window.addEventListener('focus', refreshFromServer);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshFromServer(); });
+  // A page left open beside IINA follows what is starred, tagged or hidden there (nothing is fetched but a small stamp until it changes)
+  let elseStamp = null;
+  setInterval(() => {
+    if (document.hidden || isMobilePlayer() || !serverAvailable) return;
+    fetch('/api/iina/stamp', { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).then(d => {
+      if (!d) return;
+      const was = elseStamp;
+      elseStamp = d.stamp;
+      if (!was) return;
+      if (was[0] !== d.stamp[0]) refreshFromServer();
+      if (was[1] !== d.stamp[1]) {
+        const before = Object.keys(hidden).sort().join();
+        fetch('/api/hidden', { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).then(h => { if (h && h.hidden) { hidden = h.hidden; if (Object.keys(hidden).sort().join() !== before) afterHiddenChange(); } }).catch(() => {});
+      }
+    }).catch(() => {});
+  }, 4000);
 
   function saveStars()  { saveStarsLocal();  syncToServer(); refreshToolButtons(); }
   function saveGroups() { saveGroupsLocal(); syncToServer(); refreshToolButtons(); }
@@ -445,9 +462,47 @@
     if (!v || !v.path || (listTabKind === 'library' && libView.src === 'dir' && !libView.deep && libView.dir === libDirOf(v.path) && !document.querySelector('.overlay-video'))) return null;
     return ['Show in its folder', () => showVideoFolder(id)];
   }
+  // Playing in IINA: the server makes a playlist of the videos, IINA opens it by its own link (iina://)
+  const ON_MAC = /Mac/.test(navigator.platform || '') && !(navigator.maxTouchPoints > 0);
+  function playInIina(list) {
+    const items = list.slice(0, 2000).map(v => ({ path: new URL(v.videoPath, location.href).pathname, title: [v.authorName && '@' + v.authorName, v.desc].filter(Boolean).join(' \u00b7 ') }));
+    fetch('/api/iina/list', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin: location.origin, items: items.map(x => ({ path: decodeURIComponent(x.path), title: x.title })) }) })
+      .then(r => r.json()).then(d => {
+        if (!d.url) throw new Error('no list');
+        const a = el('a'); a.href = 'iina://open?url=' + encodeURIComponent(d.url); a.click();
+      }).catch(() => spToast('IINA could not be started (the server did not answer)'));
+  }
+  // What a click on this thumbnail would play, without playing it: { idx, list }
+  let overlayGrab = null;
+  function cardList(card) {
+    const cover = card && card.querySelector('.stars-grid-cover');
+    if (!cover) return null;
+    let got = null;
+    overlayGrab = (idx, list) => { got = { idx: Math.max(0, idx), list }; };
+    try { cover.click(); } finally { overlayGrab = null; }
+    return got;
+  }
+  function playItems(card) {
+    const g = !selMode && !isMobilePlayer() && cardList(card);
+    if (!g || !g.list[g.idx]) return [];
+    const rest = g.list.slice(g.idx);
+    return [...(ON_MAC ? [['Play in IINA', () => playInIina(rest.slice(0, 1))]] : []), ...(ON_MAC && rest.length > 1 ? [['Play all from here in IINA', () => playInIina(rest)]] : []),
+      ['Pop-out player', () => popoutPlayer(g.list, g.idx)]];
+  }
+  // A right-click on a thumbnail opens its \u22ef menu at the pointer
+  document.addEventListener('contextmenu', e => {
+    const card = e.target.closest && e.target.closest('.stars-grid-card'), more = card && card.querySelector('.lib-more');
+    if (!card || selMode || isMobilePlayer() || (e.pointerType && e.pointerType !== 'mouse') || !e.target.closest('.stars-grid-cover')) return;
+    const at = { closest: () => card, getBoundingClientRect: () => ({ left: e.clientX, right: e.clientX, top: e.clientY, bottom: e.clientY }) };
+    e.preventDefault();
+    if (more) { menuAt = at; try { more.click(); } finally { menuAt = null; } }
+    else { const items = playItems(card); if (items.length) libMenu(at, items); }
+  });
+  let menuAt = null;
   function videoMenu(anchor, id, more) {
     const folder = videoFolderItem(id);
-    libMenu(anchor, [...(folder ? [folder] : []), ['Tags\u2026', () => showBulkTagger([id])],
+    anchor = menuAt || anchor;
+    libMenu(anchor, [...playItems(anchor.closest('.stars-grid-card')), ...(folder ? [folder] : []), ['Tags\u2026', () => showBulkTagger([id])],
       ...(LIB_ID.test(id) ? [['Username\u2026', () => showUsernameDialog({ ids: [id] })]] : []), ...(more || [])]);
   }
   // The row under a thumbnail: who it is by, and the ⋯ menu
@@ -782,6 +837,7 @@
   let overlayMuted   = true;
 
   function openVideoOverlay(startIdx, contextList) {
+    if (overlayGrab) { overlayGrab(startIdx, contextList); return; }
     // On mobile route to the scroll-snap feed instead of the small overlay
     if (isMobilePlayer()) {
       const fromAuthor = authorViewOpen();
@@ -3408,6 +3464,13 @@
     tgEvery.append(tgEveryLab, tgEveryIn, tgEveryUnit);
     tg.append(tgRow, tgEvery, tgStatus);
     fetch('/api/library/tg-sync', { cache: 'no-store' }).then(r => (r.ok ? r.json() : null)).then(st => { if (tgStatus.isConnected && tgStatus.textContent === '') tgShow(st); }).catch(() => {});
+
+    // ── IINA (the video player on a Mac) ──
+    if (ON_MAC) {
+      const ii = section('IINA', 'Star, tag and hide videos while you watch them in IINA. Download the plugin and open the file with IINA (1.4 or later), then allow what it asks for and restart IINA. This server\u2019s address is already filled in. Right-click a video here to play it in IINA.');
+      const a = el('a', 'set-btn', 'Download the IINA plugin'); a.href = '/api/iina/kashibox.iinaplgz'; a.style.textDecoration = 'none';
+      ii.appendChild(a);
+    }
 
     // ── Jellyfin ──
     const jfs = section('Jellyfin', 'Turn a tag into a Jellyfin library: open the \u22ef next to a tag. The library gets links to the tag\u2019s videos (no copies) and follows the tag. Jellyfin only needs to see the links folders, not your video folders. Links cannot cross mounts, so each place your videos are in (like /library1 and /library2) needs a links folder inside it. Make an API key in Jellyfin under Dashboard, API Keys; it is kept on this server and never sent to the browser.');
@@ -11010,6 +11073,16 @@ render();
       }
     }
     tryInject();
+    window.addEventListener('hashchange', showLinked);
+    setTimeout(showLinked, 600);
+  }
+  // http://kashibox/#v=<id> (the IINA plugin's "Show in kashibox"): goes to where that video is
+  function showLinked() {
+    const m = /^#v=(\d{6,25}|l[0-9a-f]{12})$/.exec(location.hash);
+    if (!m) return;
+    history.replaceState(history.state, '', location.pathname + location.search);
+    if (isHidden(m[1])) { spToast('That video is hidden. See Settings, Hidden videos.'); return; }
+    (LIB_ID.test(m[1]) ? loadLibrary(true) : archiveDbPromise()).then(() => showVideoFolder(m[1])).catch(() => spToast('That video could not be found.'));
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
