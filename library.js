@@ -295,6 +295,16 @@ async function folder(p, opts) {
   return out;
 }
 
+// Folders of the sources whose own name holds q, from the index (so only ones with videos in or below them) -> paths
+function findDirs(q, max = 40) {
+  const want = String(q || '').trim().toLowerCase().slice(0, 100);
+  if (!want) return [];
+  const out = new Set();
+  for (const src of sourceDirs()) for (const d of (countsFor(src) || new Map()).keys()) if (path.basename(d).toLowerCase().includes(want)) out.add(d);
+  const rank = d => (path.basename(d).toLowerCase().startsWith(want) ? 0 : 1);
+  return [...out].sort((a, b) => rank(a) - rank(b) || a.length - b.length || byName(a, b)).slice(0, max);
+}
+
 // How far the count of a folder's source is: { scanning: { found } | null }
 function scanState(dir) {
   const src = sourceOf(String(dir || '')), st = src && scanning.get(src);
@@ -712,5 +722,5 @@ function authorsOf(ids) {
   return out;
 }
 
-module.exports = { findLike, has, idOf: idFor, LINKS_MARK, authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
+module.exports = { findLike, has, idOf: idFor, LINKS_MARK, authorsOf, syncManaged, addGenerated, ROOT, browse, folder, scanState, findDirs, rescan, mounts, addDir, removeDir, addFiles, addFolder, removeItems, watch, unwatch, syncFolders, start,
   setAuthor, setFolderAuthor, overview, list, fileFor, coverFor, sourceDirs };
