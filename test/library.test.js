@@ -41,6 +41,19 @@ test('a folder is read live; with subfolders comes from the index, newest first,
   assert.deepEqual((await library.folder(path.join(src, 'one'), { deep: true })).files.map(f => f.title), ['d', 'c']);
 });
 
+test('folders are found by their name, wherever they are', () => {
+  assert.deepEqual(library.findDirs('DEE'), [path.join(src, 'one/deep')]);
+  assert.deepEqual(library.findDirs('o').map(d => path.basename(d)), ['one', 'two'], 'names that start with it come first');
+  assert.deepEqual([library.findDirs(''), library.findDirs('nowhere')], [[], []]);
+});
+
+test('pins are kept as folders and tags; anything else is dropped', () => {
+  const db = require('../db_stars');
+  assert.deepEqual(db.saveSettings({ libPins: ['d:/a', 't:g1', 'd:/a', 'x', 5, 'd:rel'] }).libPins, ['d:/a', 't:g1']);
+  assert.deepEqual(db.loadSettings().libPins, ['d:/a', 't:g1']);
+  assert.deepEqual(db.saveSettings({ libPins: [] }).libPins, []);
+});
+
 test('a file that is only browsed can be played by id; a file outside the sources cannot', async () => {
   const f = (await library.folder(src)).files[0];
   assert.equal(f.inLib, false);

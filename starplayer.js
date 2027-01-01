@@ -252,6 +252,7 @@
   }
   // Refresh whatever is on screen after the set of hidden videos changed
   function afterHiddenChange() {
+    libAllMemo = null;
     try {
       if (listTabKind) renderListView();
       if (activeAuthorId) renderAuthorView();
@@ -1863,17 +1864,19 @@
   const libKnown = new Map();        // id -> video, for every library or browsed file seen by this page (names, usernames, paths)
   const LIB_ID = /^l[0-9a-f]{12}$/;
 
-  // What the page shows: a source, plus filters on top of it
-  const LIB_SOURCES = { all: 'Everything', mine: 'My library', tg: 'Telegram pins', gen: 'Made here', likes: 'Likes', bookmarked: 'Favorites', dir: 'Folder', dirs: 'Folders' };
-  let libView = { src: 'mine', dir: '', deep: false, show: 'all' };       // show (folders only): all | in | out
+  // What the page shows: a place (left column), plus filters on top of it (the Filter button)
+  const LIB_SOURCES = { all: 'All videos', likes: 'Likes', bookmarked: 'Favorites', tg: 'Telegram pins', gen: 'Made here', dir: 'Folder' };
+  let libView = { src: 'all', dir: '', deep: false, show: 'all' };       // show (folders only): all | in | out
   try { const v = JSON.parse(localStorage.getItem('sp_lib_view') || 'null'); if (v && LIB_SOURCES[v.src] && (v.src !== 'dir' || v.dir)) libView = Object.assign(libView, v); } catch (_) {}
   const libGroupIds = new Set(), libLvl = new Set();     // every picked tag, any picked number
   let libUser = null, libStarred = false, libUntagged = false, libNoUser = false;
-  let libPanelOpen = false, libFilterText = '', libAllTags = false, libAllUsers = false;
+  let libPanelOpen = false, libFilterOpen = false, libFilterText = '', libAllTags = false, libAllUsers = false;
+  let libTagsOpen = false, libTagText = '';               // the folded list of tags in the left column
+  try { libTagsOpen = localStorage.getItem('sp_lib_tags') === '1'; } catch (_) {}
   let libFolder = null, libFolderSeq = 0, libFolderErr = ''; // the open folder, from the server
   const libTree = new Map(), libOpen = new Set();         // folder tree: path -> its subfolders; which ones are unfolded
   let libShown = [], libBase = [];                        // what the grid holds now, after / before the filters
-  let libPaintSide = null, libKeep = null;
+  let libPaintSide = null, libKeep = null, libRestore = null;
 
   const libVideo = x => {
     const v = { id: x.id, authorName: x.author || '', desc: x.title, createTime: x.added || x.mtime || 0, library: true, inLib: x.inLib !== false,
@@ -1932,12 +1935,12 @@
   const LIB_ICON = {
     folder: '<path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/>',
     all: '<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/>',
-    mine: '<path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zm-8 12.5v-9l6 4.5-6 4.5z"/>',
     tg: '<path d="M2 21l21-9L2 3v7l15 2-15 2z"/>',
     gen: '<path d="M12 2l2.2 6.8L21 11l-6.8 2.2L12 20l-2.2-6.8L3 11l6.8-2.2z"/>',
     likes: '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>',
     bookmarked: '<path d="M17 3H7a2 2 0 0 0-2 2v16l7-3 7 3V5a2 2 0 0 0-2-2z"/>',
     tag: '<path d="M21.4 11.6l-9-9A2 2 0 0 0 11 2H4a2 2 0 0 0-2 2v7c0 .6.2 1.1.6 1.4l9 9a2 2 0 0 0 2.8 0l7-7a2 2 0 0 0 0-2.8zM5.5 7A1.5 1.5 0 1 1 7 5.5 1.5 1.5 0 0 1 5.5 7z"/>',
+    user: '<path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.7 0-8 1.3-8 4v2h16v-2c0-2.7-5.3-4-8-4z"/>',
     sync: '<path d="M12 4V1L8 5l4 4V6a6 6 0 0 1 5.3 8.8l1.5 1.5A8 8 0 0 0 12 4zm0 14a6 6 0 0 1-5.3-8.8L5.2 7.7A8 8 0 0 0 12 20v3l4-4-4-4v3z"/>',
   };
   const libIcon = (name, size) => `<svg class="lib-ico" viewBox="0 0 24 24" width="${size || 16}" height="${size || 16}" fill="currentColor" aria-hidden="true">${LIB_ICON[name]}</svg>`;
@@ -1962,20 +1965,35 @@
   }
 
   // ── Going places ──
-  // Back and Forward, like in a file browser: the places you were, for as long as the page is open
+  // Back and Forward, like in a file browser: the places you were with their filters, for as long as the page is open
   let libPast = [], libNext = [];
-  const libSpot = () => ({ src: libView.src, dir: libView.dir });
+  const libFilterState = () => ({ tags: [...libGroupIds], lvl: [...libLvl], user: libUser, starred: libStarred, untagged: libUntagged, noUser: libNoUser });
+  function libSetFilterState(f) {
+    libClearFilters();
+    if (!f) return;
+    (f.tags || []).forEach(x => libGroupIds.add(x)); (f.lvl || []).forEach(x => libLvl.add(x));
+    libUser = f.user || null; libStarred = !!f.starred; libUntagged = !!f.untagged; libNoUser = !!f.noUser;
+  }
+  function libSpot() {
+    const grid = listTabKind === 'library' && document.getElementById('list-grid');
+    return { view: Object.assign({}, libView), filters: libFilterState(), q: listQuery, at: grid ? { loaded: grid.querySelectorAll('.stars-grid-card').length, scroll: grid.scrollTop } : null };
+  }
+  function libRemember() { libPast.push(libSpot()); if (libPast.length > 100) libPast.shift(); libNext = []; }
+  // Every change of a filter is a step that Back takes back
+  function libFilter(change) { libRemember(); change(); renderListView(); }
   function libTravel(from, to) {
     const spot = from.pop();
     if (!spot) return;
     to.push(libSpot());
-    libGo(spot, true);
+    libSetFilterState(spot.filters);
+    libRestore = spot.at; libFolder = null;
+    libGo(spot.view, { travel: true, q: spot.q });
   }
-  // One folder up; above the folders you added is the list of them
+  // One folder up (the filters stay); above the folders you added is All videos
   function libUp() {
     if (libView.src !== 'dir') return;
     const d = libView.dir, inside = libInfo && libInfo.dirs.some(x => x !== d && libUnder(d, x));
-    if (inside) libOpenFolder(libDirOf(d)); else libGo({ src: 'dirs', dir: '' });
+    if (inside) libOpenFolder(libDirOf(d), true); else libGo({ src: 'all', dir: '' }, { keep: true });
   }
   document.addEventListener('keydown', e => {
     if (listTabKind !== 'library' || !e.altKey || e.key !== 'ArrowUp' || document.querySelector('.overlay-video, #sp-lib-modal')) return;
@@ -1994,7 +2012,7 @@
       c.title = title; crumbs.appendChild(c);
     };
     const inDir = libView.src === 'dir';
-    crumb('Folders', 'All your folders', inDir ? () => libGo({ src: 'dirs', dir: '' }) : null);
+    crumb(LIB_SOURCES[inDir ? 'all' : libView.src], '', inDir ? () => libGo({ src: 'all', dir: '' }) : null);
     if (inDir) {
       let parents = libFolder && libFolder.parents;
       if (!parents) {              // still loading: the path is known already
@@ -2005,25 +2023,120 @@
       parents.forEach((p, i) => crumb(p.name, p.path, i < parents.length - 1 ? () => libOpenFolder(p.path) : null));
     }
     bar.appendChild(crumbs);
+    const pin = libPinHere();
+    if (pin) {
+      const on = libPins().includes(pin);
+      const b = btn('lib-path-btn lib-pin' + (on ? ' on' : ''), on ? 'Unpin' : 'Pin', () => { libTogglePin(pin); renderListView(); }, on ? 'Take it off the top of the left column' : 'Keep it at the top of the left column');
+      b.setAttribute('aria-pressed', String(on)); bar.appendChild(b);
+    }
     requestAnimationFrame(() => { crumbs.scrollLeft = crumbs.scrollWidth; });      // a long path: the end is what matters
     return bar;
   }
 
-  function libGo(view, travelling) {
-    if (!travelling && view.src !== undefined && (view.src !== libView.src || (view.dir || '') !== (libView.dir || ''))) { libPast.push(libSpot()); if (libPast.length > 100) libPast.shift(); libNext = []; }
+  // Go to a place. Its filters start empty, unless keep (a subfolder, one folder up) or filters says otherwise.
+  // Without a src only the view of the open folder changes.
+  function libGo(view, opt) {
+    opt = opt || {};
+    const place = view.src !== undefined;
+    if (place && !opt.travel) {
+      const was = JSON.stringify(libFilterState()), old = libView.src + libView.dir, spot = libSpot();
+      if (!opt.keep) libSetFilterState(opt.filters);
+      if (old !== view.src + (view.dir || '') || was !== JSON.stringify(libFilterState())) { libPast.push(spot); if (libPast.length > 100) libPast.shift(); libNext = []; }
+    }
     libView = Object.assign({}, libView, view);
     try { localStorage.setItem('sp_lib_view', JSON.stringify(libView)); } catch (_) {}
     libShown = []; libPanelOpen = false;
-    if (view.src || view.dir) { listQuery = ''; selMode = false; selVideos.clear(); paintSelection(); }
+    if (isMobilePlayer()) libFilterOpen = false;
+    if (place) { listQuery = opt.q || ''; selMode = false; selVideos.clear(); paintSelection(); }
+    if (libView.src === 'dir' && libFolder && libFolder.path !== libView.dir) libFolder = null;
     if (listTabKind !== 'library') { showListTab('library'); return; }
-    if (libView.src === 'dir') { if (!libFolder || libFolder.path !== libView.dir) libFolder = null; renderListView(); libLoadFolder().then(() => { if (listTabKind === 'library') renderListView(); }); }
-    else renderListView();
+    renderListView();
+    if (libView.src === 'dir') libLoadFolder().then(() => { if (listTabKind === 'library') renderListView(); });
   }
-  const libOpenFolder = dir => libGo({ src: 'dir', dir });
+  const libOpenFolder = (dir, keep) => libGo({ src: 'dir', dir }, { keep });
+  const libOpenTag = id => libGo({ src: 'all', dir: '' }, { filters: { tags: [id] } });
+
+  // ── Pins: folders and tags kept at the top of the left column, on every device (settings.json) ──
+  // 'd:<folder>' or 't:<tag id>'
+  const libPins = () => (Array.isArray(settings.libPins) ? settings.libPins : []);
+  function libTogglePin(key) {
+    const have = libPins();
+    saveSettings({ libPins: have.includes(key) ? have.filter(x => x !== key) : [...have, key].slice(-60) }).then(err => { if (err) spToast(err); });
+  }
+  // the one tag that is all there is to this view, or null
+  function libTagHere() {
+    return libView.src === 'all' && libGroupIds.size === 1 && libFilterCount() === 1 ? [...libGroupIds][0] : null;
+  }
+  // what the Pin button would pin now, or null
+  function libPinHere() {
+    if (libView.src === 'dir') return libFilterCount() ? null : 'd:' + libView.dir;
+    const t = libTagHere();
+    return t && groups.some(g => g.id === t) ? 't:' + t : null;
+  }
+
+  // ── Go to… (⌘K / Ctrl+K): type part of a place, folder, tag or username ──
+  document.addEventListener('keydown', e => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k' || isMobilePlayer() || document.querySelector('.overlay-video, #sp-lib-modal')) return;
+    e.preventDefault(); showGoTo();
+  });
+  function showGoTo() {
+    const { body, close } = libModal('Go to');
+    const find = el('input', 'set-input'); find.type = 'text'; find.placeholder = 'A folder, tag or username'; find.autocomplete = 'off'; find.spellcheck = false; find.setAttribute('aria-label', find.placeholder);
+    const list = el('div', 'lib-list'); list.setAttribute('role', 'listbox');
+    body.append(find, list);
+    let rows = [], at = 0, found = [], seq = 0, timer = null;
+    const folderName = d => { const root = ((libInfo && libInfo.dirs) || []).filter(x => libUnder(d, x)).sort((a, b) => b.length - a.length)[0]; return root && root !== d ? libBaseName(root) + '/' + libDirOf(d).slice(root.length + 1) : ''; };
+    const paint = () => {
+      const q = find.value.trim().toLowerCase().replace(/^@/, ''), out = [], seen = new Set();
+      const add = (kind, key, name, sub, icon, go) => { if (seen.has(kind + key)) return; seen.add(kind + key); out.push({ name, sub, icon, go, rank: !q ? 0 : name.toLowerCase().replace(/^@/, '').startsWith(q) ? 0 : 1 }); };
+      const folder = d => add('d', d, libBaseName(d), folderName(d) || 'Folder', 'folder', () => libOpenFolder(d));
+      const tag = g => add('t', g.id, g.name, 'Tag', 'tag', () => libOpenTag(g.id));
+      if (!q) {
+        libPins().forEach(k => { if (k[0] === 'd') folder(k.slice(2)); else { const g = groups.find(x => x.id === k.slice(2)); if (g) tag(g); } });
+        ['all', 'likes', 'bookmarked'].forEach(k => add('p', k, LIB_SOURCES[k], '', k, () => libGo({ src: k, dir: '' })));
+        ((libInfo && libInfo.dirs) || []).forEach(folder);
+      } else {
+        const has = n => n.toLowerCase().includes(q);
+        ['all', 'likes', 'bookmarked'].concat(settings.tgDb ? ['tg'] : []).forEach(k => { if (has(LIB_SOURCES[k])) add('p', k, LIB_SOURCES[k], '', k, () => libGo({ src: k, dir: '' })); });
+        ((libInfo && libInfo.dirs) || []).concat([...libTree.values()].flatMap(k => k.map(x => x.path)), found).forEach(d => { if (has(libBaseName(d))) folder(d); });
+        groups.forEach(g => { if (has(g.name)) tag(g); });
+        libAllUsersMap().forEach((n, k) => { if (k.includes(q)) add('u', k, '@' + n, 'Username', 'user', () => libGo({ src: 'all', dir: '' }, { filters: { user: k } })); });
+      }
+      rows = out.map((r, i) => [r, i]).sort((a, b) => a[0].rank - b[0].rank || a[1] - b[1]).map(x => x[0]).slice(0, 40);
+      at = Math.min(at, Math.max(0, rows.length - 1));
+      list.innerHTML = '';
+      rows.forEach((r, i) => {
+        const b = btn('lib-row' + (i === at ? ' at' : ''), '', () => { close(); r.go(); });
+        b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(i === at));
+        b.innerHTML = libIcon(r.icon, 18); b.append(el('span', '', r.name), el('span', 'lib-tag-n', r.sub)); list.appendChild(b);
+      });
+      if (!rows.length) list.appendChild(el('div', 'lib-side-note', 'Nothing by that name.'));
+    };
+    const move = d => { at = (at + d + rows.length) % (rows.length || 1); [...list.children].forEach((b, i) => { b.classList.toggle('at', i === at); b.setAttribute('aria-selected', String(i === at)); }); list.children[at]?.scrollIntoView({ block: 'nearest' }); };
+    find.addEventListener('input', () => {
+      at = 0; paint();
+      // folders that were not unfolded yet are known to the server only
+      clearTimeout(timer);
+      const q = find.value.trim(), me = ++seq;
+      if (q.length > 1) timer = setTimeout(() => fetch('/api/library/find?q=' + encodeURIComponent(q), { cache: 'no-store' }).then(r => r.json()).then(d => { if (me === seq && list.isConnected) { found = d.dirs || []; paint(); } }).catch(() => {}), 150);
+    });
+    find.addEventListener('keydown', e => {
+      if (e.key === 'ArrowDown') { e.preventDefault(); move(1); } else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+      else if (e.key === 'Enter' && rows[at]) { e.preventDefault(); close(); rows[at].go(); }
+    });
+    paint(); find.focus();
+    if (!libItems) loadLibrary().then(() => { if (list.isConnected) paint(); });
+  }
+  // every username of the videos in All videos: lower-case -> as written
+  function libAllUsersMap() {
+    const m = new Map();
+    libAllItems().forEach(v => { if (v.authorName) { const k = v.authorName.toLowerCase(); if (!m.has(k)) m.set(k, v.authorName); } });
+    return m;
+  }
   // Open a source or folder at one video: no filters, scrolled to it, and it lights up for a moment
   let libRevealId = null;
   function libReveal(view, id) {
-    libClearFilters(); libRevealId = id;
+    libRevealId = id;
     libFolder = null;
     libGo(view);
   }
@@ -2076,19 +2189,28 @@
     }, 2500);
   }
 
-  // The videos of the current source, before any filter
+  // All videos: the library's own, then Likes and Favorites. Kept until one of them changes (the left column counts it often)
+  let libAllMemo = null;
+  function libAllItems() {
+    const hid = Object.keys(hidden).length;
+    if (libAllMemo && libAllMemo.db === _dbCache && libAllMemo.items === libItems && libAllMemo.hid === hid) return libAllMemo.list;
+    const seen = new Set();
+    const list = [...(libItems || []), ...(_dbCache ? [...collectionItems('likes', 'all'), ...collectionItems('bookmarked', 'all')] : [])].filter(v => !isHidden(v.id) && !seen.has(v.id) && seen.add(v.id));
+    libAllMemo = { db: _dbCache, items: libItems, hid, list, ids: seen };
+    return list;
+  }
+
+  // The videos of the current place, before any filter
   function libSourceItems() {
     const mine = libItems || [];
     switch (libView.src) {
       case 'tg': case 'gen': return mine.filter(v => v.from === libView.src);
       case 'likes': case 'bookmarked': return collectionItems(libView.src, 'all');
-      case 'all': { const seen = new Set(); return [...mine, ...collectionItems('likes', 'all'), ...collectionItems('bookmarked', 'all')].filter(v => !seen.has(v.id) && seen.add(v.id)); }
       case 'dir':
         if (libView.show === 'in') return mine.filter(v => (libView.deep ? libUnder(v.path, libView.dir) : libDirOf(v.path) === libView.dir));
         if (!libFolder) return [];
         return libView.show === 'out' ? libFolder.videosList.filter(v => !v.inLib) : libFolder.videosList;
-      case 'dirs': return [];
-      default: return mine;
+      default: return libAllItems();
     }
   }
 
@@ -2121,7 +2243,10 @@
     const viewKey = JSON.stringify([libView, listQuery, [...libGroupIds], [...libLvl], libUser, libStarred, libUntagged, libNoUser, getSort('library'), libBy]);
     const prev = listViewEl.querySelector('#list-grid');
     const keep = prev && libKeep === viewKey ? { loaded: prev.querySelectorAll('.stars-grid-card').length, scroll: prev.scrollTop } : null;
-    const sideScroll = listViewEl.querySelector('#lib-sidebar')?.scrollTop || 0;
+    const sideScroll = listViewEl.querySelector('#lib-sidebar')?.scrollTop || 0, filterScroll = listViewEl.querySelector('.lib-filter')?.scrollTop || 0;
+    // the field being typed in keeps the cursor when the page is drawn again under it
+    const typing = ['list-search', 'lib-filter-find', 'lib-side-find'].find(c => document.activeElement && document.activeElement.classList.contains(c));
+    const caret = typing ? document.activeElement.selectionStart : 0;
     libKeep = viewKey;
     releaseGridPreviews(listViewEl);
     listViewEl.innerHTML = '';
@@ -2137,15 +2262,11 @@
     layout.append(sidebar, main);
     listViewEl.appendChild(layout);
 
-    // title: the source, or the way down to the open folder
-    const title = el('span', 'stars-main-title lib-title');
-    if (libView.src === 'dir') { title.textContent = libBaseName(libView.dir); title.title = libView.dir; }
-    else title.textContent = LIB_SOURCES[libView.src];
-    const count = el('span', 'stars-main-count');
+    const count = el('span', 'stars-main-count'); count.setAttribute('aria-live', 'polite');
 
     const search = el('input', 'list-search');
     search.type = 'search'; search.value = listQuery;
-    search.placeholder = libView.src === 'dirs' ? 'Find a folder' : libView.src === 'dir' ? 'Search this folder' : 'Search names and usernames';
+    search.placeholder = libView.src === 'dir' ? 'Search this folder' : 'Search names';
     search.setAttribute('aria-label', search.placeholder);
     let timer = null;
     search.addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => {
@@ -2153,23 +2274,21 @@
       if (libView.src === 'dir' && libView.deep && libView.show !== 'in') libLoadFolder().then(body); else body();
     }, 220); });
 
-    const actions = el('div', 'lib-actions');
-    if (mobile) actions.appendChild(btn('set-btn lib-add-btn', 'Browse' + (libFilterCount() ? ' (' + libFilterCount() + ')' : ''), () => { libPanelOpen = !libPanelOpen; sidebar.classList.toggle('open', libPanelOpen); }));
-    actions.append(
-      btn('set-btn lib-add-btn', '+ Add folder', () => showLibraryFolderPicker()),
-      btn('set-btn lib-add-btn' + (selMode ? ' on' : ''), selMode ? 'Done' : 'Select', () => { selMode = !selMode; if (!selMode) selVideos.clear(); paintSelection(); renderListView(); }, 'Pick several videos to tag, name or remove them together'));
+    const left = el('div', 'lib-left'), actions = el('div', 'lib-actions'), chips = el('div', 'lib-chips'), panel = el('div', 'lib-filter');
+    if (mobile) left.appendChild(btn('set-btn lib-add-btn', 'Places', () => { libPanelOpen = !libPanelOpen; sidebar.classList.toggle('open', libPanelOpen); }));
+    const fb = btn('set-btn lib-add-btn lib-filter-btn', '', () => { libFilterOpen = !libFilterOpen; fb.setAttribute('aria-expanded', String(libFilterOpen)); paintLibFilter(panel); }, 'Narrow down what this place shows');
+    fb.innerHTML = '<svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M10 18h4v-2h-4v2zM3 6v2h18V6H3zm3 7h12v-2H6v2z"/></svg>Filter';
+    fb.setAttribute('aria-expanded', String(libFilterOpen));
+    left.append(fb, chips);
     if (selMode) actions.appendChild(btn('set-btn lib-add-btn lib-pick-all', 'All', () => { libShown.forEach(v => selVideos.add(v.videoPath)); paintSelection(); }, 'Pick everything this page is showing'));
-    if (settings.tgDb || (libInfo && libInfo.watch.length)) actions.appendChild(btn('set-btn lib-add-btn', 'Sync now', e => libSyncNow(e.currentTarget), 'Look for new videos in the folders kept in sync' + (settings.tgDb ? ' and in the Telegram pins' : '')));
+    actions.appendChild(btn('set-btn lib-add-btn' + (selMode ? ' on' : ''), selMode ? 'Done' : 'Select', () => { selMode = !selMode; if (!selMode) selVideos.clear(); paintSelection(); renderListView(); }, 'Pick several videos to tag, name or remove them together'));
+    const dots = btn('set-btn lib-add-btn lib-dots', '⋯', e => libPageMenu(e.currentTarget), 'More'); dots.setAttribute('aria-label', 'More'); actions.appendChild(dots);
 
-    const top = el('div', 'lib-head-row'); top.append(title, count);
-    header.append(top);
-    if (mobile) header.append(buildListGear(), buildListSeg('library'));
-    header.append(actions, search, buildGridControls('library', grid, listViewEl));
-    main.append(header);
-    if (libView.src === 'dir' || libView.src === 'dirs') main.append(buildPathBar());
+    const path = buildPathBar();
+    if (mobile) { left.appendChild(count); header.append(path, buildListGear(), buildListSeg('library'), left, actions, search, buildGridControls('library', grid, listViewEl)); main.append(header); }
+    else { header.append(left, count, search, buildGridControls('library', grid, listViewEl), actions); main.append(path, header); }
+    main.append(panel);
     if (libView.src === 'dir') main.append(buildFolderBar());
-    if (libView.src === 'mine') main.append(buildTreeBar());
-    const chips = el('div', 'lib-chips'); main.append(chips);
     const errs = libInfo && libInfo.sync ? Object.entries(libInfo.sync.errors) : [];
     errs.forEach(([d, code]) => main.append(el('div', 'lib-warn', `“${libBaseName(d)}” could not be synced: ${LIB_SCAN_ERR[code] || code}.`)));
     main.append(grid);
@@ -2178,9 +2297,10 @@
       releaseGridPreviews(listViewEl);
       grid.innerHTML = '';
       paintChips(chips);
-      const needsDb = ['all', 'likes', 'bookmarked'].includes(libView.src);
-      if (needsDb && !_dbCache && !_dbFailed) archiveDbPromise().then(() => { if (listTabKind === 'library') renderListView(); }).catch(() => { if (listTabKind === 'library') renderListView(); });
-      if (!libItems || (needsDb && !_dbCache && !_dbFailed) || (libView.src === 'dir' && !libFolder && !libFolderErr)) { grid.appendChild(el('div', 'author-empty', 'Loading…')); paintLibSidebar(sidebar, [], []); return; }
+      const waits = ['all', 'likes', 'bookmarked'].includes(libView.src) && !_dbCache && !_dbFailed;
+      if (waits) archiveDbPromise().then(() => { if (listTabKind === 'library') renderListView(); }).catch(() => { if (listTabKind === 'library') renderListView(); });
+      // All videos starts with the library's own while the archive's lists are still coming
+      if (!libItems || (waits && !(libView.src === 'all' && libItems.length)) || (libView.src === 'dir' && !libFolder && !libFolderErr)) { libBase = libShown = []; grid.appendChild(el('div', 'author-empty', 'Loading…')); paintLibSidebar(sidebar); paintLibFilter(panel); return; }
       const q = listQuery.trim().toLowerCase();
       let items = libSourceItems().filter(v => !isHidden(v.id));
       const served = libView.src === 'dir' && libView.deep && libView.show !== 'in';     // the server already searched (folder names too)
@@ -2191,22 +2311,21 @@
       const capped = served && libFolder && libFolder.total > libFolder.files.length;
       count.textContent = capped && !libFilterCount() ? `${plural(libFolder.total, 'video')}, newest ${items.length.toLocaleString()} shown` : plural(items.length, 'video');
       if (libView.src === 'dir' && libFolder) paintSubfolders(grid, q);
-      if (libView.src === 'dirs') {
-        const dirs = libInfo.dirs.map(d => ({ name: libBaseName(d), path: d, videos: null, inLib: (libItems || []).filter(v => libUnder(v.path, d)).length, author: '' })).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-        count.textContent = plural(dirs.length, 'folder');
-        paintSubfolders(grid, q, dirs);
-      }
-      if (!items.length && !(libView.src === 'dirs' && libInfo && libInfo.dirs.length)) grid.appendChild(libEmptyNote(q));
+      if (!items.length) grid.appendChild(libEmptyNote(q));
       if (libIsTree()) paintLibTree(grid, items); else fillGrid(grid, items, (v, idx) => buildLibraryCard(v, idx, items));
-      if (keep) { if (grid._fillTo) grid._fillTo(keep.loaded); grid.scrollTop = keep.scroll; }
+      const back = keep || libRestore; libRestore = null;
+      if (back) { if (grid._fillTo) grid._fillTo(back.loaded); grid.scrollTop = back.scroll; }
       observeGridPreviews(grid);
       if (selVideos.size) paintSelection();
       libPaintReveal(grid);
-      libPaintSide = () => { if (sidebar.isConnected) paintLibSidebar(sidebar, libBase, libShown); };
+      libPaintSide = () => { if (sidebar.isConnected) { paintLibSidebar(sidebar); paintLibFilter(panel); } };
       libPaintSide();
       sidebar.scrollTop = sideScroll;
     }
     body();
+    panel.scrollTop = filterScroll;
+    const field = typing && listViewEl.querySelector('.' + typing);
+    if (field) { field.focus({ preventScroll: true }); field.setSelectionRange(caret, caret); }
   }
 
   // Once, when the page opens: read what is new, then keep an eye on it while it stays open
@@ -2230,7 +2349,7 @@
     const n = el('div', 'author-empty');
     if (libView.src === 'dir' && libFolderErr) n.textContent = 'This folder cannot be shown: ' + libFolderErr + '.';
     else if (q) n.textContent = 'No matches.';
-    else if (libFilterCount()) n.append('Nothing here has all of these filters. ', btn('lib-link', 'Clear filters', () => { libClearFilters(); renderListView(); }));
+    else if (libFilterCount()) n.append('Nothing here has all of these filters. ', btn('lib-link', 'Clear filters', () => libFilter(libClearFilters)));
     else if (libView.src === 'dir' && !libView.deep && libView.show === 'all' && libFolder && libFolder.dirs.length && libFolder.videos !== 0) n.append('No videos directly in this folder. ', btn('lib-link', libFolder.videos ? `Show the ${libFolder.videos.toLocaleString()} in its subfolders` : 'Look in its subfolders', () => { libFolder = null; libGo({ deep: true }); }));
     else if (libView.src === 'dir') n.textContent = libFolder && libFolder.scanning && libView.deep ? 'Reading the folder for the first time…' : libView.show === 'in' ? 'Nothing from this folder is in your library yet.' : libView.show === 'out' ? 'Everything here is already in your library.' : libFolder && libFolder.dirs.length ? 'No videos directly in this folder.' : 'This folder has no videos.';
     else if (libView.src === 'tg') n.textContent = settings.tgDb ? 'No pinned videos yet. Pin one in the Telegram downloader and it shows up here.' : 'Not set up yet: name the downloader’s database in Settings.';
@@ -2242,28 +2361,99 @@
 
   function paintChips(box) {
     box.innerHTML = '';
-    const chip = (text, off) => box.appendChild(btn('lib-chip', text + ' ✕', () => { off(); renderListView(); }, 'Remove this filter'));
+    const chip = (text, off) => { const b = btn('lib-chip', text + ' ✕', () => libFilter(off), 'Remove this filter'); b.setAttribute('aria-label', 'Remove filter ' + text); box.appendChild(b); };
     libGroupIds.forEach(gid => { const g = groups.find(x => x.id === gid); if (g) chip(g.name, () => libGroupIds.delete(gid)); else libGroupIds.delete(gid); });
     libLvl.forEach(n => chip(numName() + ' ' + n, () => libLvl.delete(n)));
-    if (libUser) chip('@' + ((libUsers().get(libUser) || {}).name || libUser), () => { libUser = null; });
+    if (libUser) chip('@' + libUserName(libUser), () => { libUser = null; });
     if (libStarred) chip('Starred', () => { libStarred = false; });
     if (libUntagged) chip('Untagged', () => { libUntagged = false; });
     if (libNoUser) chip('No username', () => { libNoUser = false; });
-    if (libFilterCount() > 1) box.appendChild(btn('lib-link', 'Clear all', () => { libClearFilters(); renderListView(); }));
-    box.style.display = libFilterCount() ? '' : 'none';
+    if (libFilterCount() > 1) box.appendChild(btn('lib-link', 'Clear all', () => libFilter(libClearFilters)));
+  }
+  const libUserName = k => { const v = libAllItems().find(x => x.authorName && x.authorName.toLowerCase() === k); return v ? v.authorName : k; };
+
+  // ── The Filter panel: what the videos of this place can be narrowed down by ──
+  function paintLibFilter(box) {
+    const scroll = box.scrollTop, typing = document.activeElement && document.activeElement.classList.contains('lib-filter-find');
+    box.style.display = libFilterOpen ? '' : 'none';
+    box.innerHTML = '';
+    if (!libFilterOpen) return;
+    const shown = libShown, f = libFilterText.trim().toLowerCase().replace(/^@/, '');
+    const head = text => box.appendChild(el('div', 'lib-filter-head', text));
+    const opt = (row, label, on, n, change) => {
+      const b = btn('lib-opt' + (on ? ' on' : '') + (!on && n === 0 ? ' dim' : ''), label, () => libFilter(change));
+      b.setAttribute('aria-pressed', String(on));
+      if (n !== null) b.appendChild(el('span', 'lib-opt-n', n.toLocaleString()));
+      row.appendChild(b);
+    };
+    const line = () => box.appendChild(el('div', 'lib-filter-row'));
+
+    const ids = new Set(shown.map(v => v.id));
+    const cnt = list => { let c = 0; for (const id of new Set(list)) if (ids.has(id)) c++; return c; };
+    const um = new Map();
+    shown.forEach(v => { if (!v.authorName) return; const k = v.authorName.toLowerCase(), e = um.get(k); if (e) e.n++; else um.set(k, { name: v.authorName, n: 1 }); });
+    if (libUser && !um.has(libUser)) um.set(libUser, { name: libUserName(libUser), n: 0 });
+
+    if (groups.length + um.size > 12) {
+      const find = el('input', 'lib-side-find lib-filter-find'); find.type = 'search'; find.placeholder = 'Find a tag or username'; find.value = libFilterText; find.setAttribute('aria-label', find.placeholder);
+      find.addEventListener('input', () => { libFilterText = find.value; paintLibFilter(box); });
+      box.appendChild(find);
+    }
+    if (!f) {
+      head('Show');
+      const r = line(), any = new Set(groups.flatMap(g => g.videoIds));
+      opt(r, 'Starred', libStarred, shown.filter(v => stars[v.id]).length, () => { libStarred = !libStarred; });
+      opt(r, 'Untagged', libUntagged, libGroupIds.size ? null : shown.filter(v => !any.has(v.id)).length, () => { libUntagged = !libUntagged; if (libUntagged) libGroupIds.clear(); });
+      opt(r, 'No username', libNoUser, libUser ? null : shown.filter(v => !v.authorName).length, () => { libNoUser = !libNoUser; if (libNoUser) libUser = null; });
+      const have = new Map(); libBase.forEach(v => { const k = levels[v.id]; if (k !== undefined) have.set(k, (have.get(k) || 0) + 1); });
+      const nums = numFilterList().filter(k => libLvl.has(k) || have.has(k));
+      if (nums.length) { head(numName()); const l = line(); nums.forEach(k => opt(l, String(k), libLvl.has(k), have.get(k) || 0, () => { if (!libLvl.delete(k)) libLvl.add(k); })); }
+    }
+    const tags = groups.filter(g => !f || g.name.toLowerCase().includes(f)).map(g => ({ g, n: cnt(g.videoIds) }))
+      .sort((a, b) => (libGroupIds.has(b.g.id) - libGroupIds.has(a.g.id)) || ((b.n > 0) - (a.n > 0)) || (groupSortOrder === 'count' ? b.n - a.n : 0) || a.g.name.localeCompare(b.g.name));
+    const some = tags.filter(t => t.n || libGroupIds.has(t.g.id)), show = f || libAllTags ? tags : some;
+    head('Tags');
+    const tr = line();
+    show.forEach(({ g, n }) => { const on = libGroupIds.has(g.id); opt(tr, g.name, on, n, () => { if (on) libGroupIds.delete(g.id); else { libGroupIds.add(g.id); libUntagged = false; } }); });
+    if (!show.length) tr.appendChild(el('span', 'lib-folder-note', f ? 'No tag by that name.' : groups.length ? 'None of these videos has a tag.' : 'No tags yet.'));
+    if (!f && tags.length > some.length) tr.appendChild(btn('lib-link', libAllTags ? 'Hide unused tags' : `Show all ${tags.length}`, () => { libAllTags = !libAllTags; paintLibFilter(box); }));
+
+    const users = [...um.entries()].filter(([k]) => !f || k.includes(f)).sort((a, b) => ((b[0] === libUser) - (a[0] === libUser)) || b[1].n - a[1].n || a[0].localeCompare(b[0]));
+    if (users.length) {
+      head('Usernames');
+      const ur = line(), cap = f ? 60 : libAllUsers ? 200 : 12, more = users.length - cap;
+      users.slice(0, cap).forEach(([k, u]) => opt(ur, '@' + u.name, libUser === k, u.n, () => { libUser = libUser === k ? null : k; libNoUser = false; }));
+      if (more > 0) ur.appendChild(f || libAllUsers ? el('span', 'lib-folder-note', `${more.toLocaleString()} more: use the search above`) : btn('lib-link', `Show more (${more.toLocaleString()})`, () => { libAllUsers = true; paintLibFilter(box); }));
+    }
+    box.scrollTop = scroll;
+    const i = typing && box.querySelector('.lib-filter-find');
+    if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
   }
 
-  // ── "My library" as a tree: folders, sources or tags that fold out, with their videos inside ──
-  const LIB_BY = [['folders', 'Folders'], ['sources', 'Sources'], ['tags', 'Tags'], ['none', 'No groups']];
-  let libBy = 'folders';
+  // ── The ⋯ menu of the page ──
+  function libPageMenu(anchor) {
+    const items = [['Add a folder…', () => showLibraryFolderPicker()]];
+    if (settings.tgDb || (libInfo && libInfo.watch.length)) items.push(['Sync now', () => libSyncNow()]);
+    if (libView.src === 'dir' && libFolder) items.push(['This folder'], ...libFolderItems(libFolder));
+    if (libView.src === 'all') {
+      items.push(['Group by']);
+      LIB_BY.forEach(([k, label]) => items.push([(libBy === k ? '✓ ' : '') + label, () => { if (libBy === k) return; libBy = k; libSaveTree(); renderListView(); }]));
+      if (libIsTree()) items.push(['Fold all groups', () => { libNodeOpen.clear(); libNodeShown.clear(); libSaveTree(); renderListView(); }]);
+    }
+    libMenu(anchor, items);
+  }
+
+  // ── All videos in groups (⋯, Group by): folders, sources or tags that fold out, with their videos inside ──
+  const LIB_BY = [['none', 'No groups'], ['folders', 'Folders'], ['sources', 'Sources'], ['tags', 'Tags']];
+  let libBy = 'none';
   const libNodeOpen = new Set(), libNodeShown = new Map();      // node key -> unfolded / how many of its videos are drawn
   try {
-    const t = JSON.parse(localStorage.getItem('sp_lib_tree') || 'null');
+    const t = JSON.parse(localStorage.getItem('sp_lib_groups') || 'null');
     if (t && LIB_BY.some(x => x[0] === t.by)) libBy = t.by;
     if (t && Array.isArray(t.open)) t.open.forEach(k => typeof k === 'string' && libNodeOpen.add(k));
   } catch (_) {}
-  const libSaveTree = () => { try { localStorage.setItem('sp_lib_tree', JSON.stringify({ by: libBy, open: [...libNodeOpen].slice(-400) })); } catch (_) {} };
-  const libIsTree = () => libView.src === 'mine' && libBy !== 'none';
+  const libSaveTree = () => { try { localStorage.setItem('sp_lib_groups', JSON.stringify({ by: libBy, open: [...libNodeOpen].slice(-400) })); } catch (_) {} };
+  const libIsTree = () => libView.src === 'all' && libBy !== 'none';
 
   // node: { key, name, title, icon, path?, tag?, items (its own videos), kids, total (with everything below) }
   function libFolderNodes(items, prefix) {
@@ -2298,14 +2488,21 @@
     return out;
   }
   function libTreeNodes(items) {
-    if (libBy === 'folders') return libFolderNodes(items, 'f:');
+    // Likes and Favorites are not folders of the library: one group each
+    const own = items.filter(v => v.library);
+    const rest = ['likes', 'bookmarked'].map(k => {
+      const list = items.filter(v => !v.library && v.videoPath.startsWith(k === 'likes' ? 'data/Likes/' : 'data/Favorites/'));
+      return { key: 'x:' + k, name: LIB_SOURCES[k], title: LIB_SOURCES[k], icon: k, items: list, kids: [], total: list.length };
+    }).filter(n => n.total);
+    if (libBy === 'folders') return [...libFolderNodes(own, 'f:'), ...rest];
     if (libBy === 'sources') {
-      const kinds = [['tg', LIB_SOURCES.tg, 'tg'], ['sync', 'Folders kept in sync', 'sync'], ['hand', 'Added by hand', 'mine'], ['gen', LIB_SOURCES.gen, 'gen']];
+      items = own;
+      const kinds = [['tg', LIB_SOURCES.tg, 'tg'], ['sync', 'Folders kept in sync', 'sync'], ['hand', 'Added by hand', 'folder'], ['gen', LIB_SOURCES.gen, 'gen']];
       const of = v => (v.from === 'tg' || v.from === 'gen' ? v.from : libWatchedBy(v.path) ? 'sync' : 'hand');
       return kinds.map(([k, name, icon]) => {
         const own = items.filter(v => of(v) === k);
         return { key: 's:' + k, name, title: name, icon, items: [], kids: own.length ? libFolderNodes(own, 's:' + k + ':') : [], total: own.length };
-      }).filter(n => n.total);
+      }).filter(n => n.total).concat(rest);
     }
     const byId = new Map(items.map((v, i) => [v.id, i])), tagged = new Set();
     const nodes = groups.map(g => {
@@ -2313,8 +2510,8 @@
       own.forEach(v => tagged.add(v.id));
       return { key: 't:' + g.id, name: g.name, title: g.name, icon: 'tag', tag: g, items: own, kids: [], total: own.length };
     }).filter(n => n.total).sort((a, b) => (groupSortOrder === 'count' ? b.total - a.total : 0) || a.name.localeCompare(b.name));
-    const rest = items.filter(v => !tagged.has(v.id));
-    if (rest.length) nodes.push({ key: 't:', name: 'Untagged', title: 'Untagged', icon: 'tag', items: rest, kids: [], total: rest.length });
+    const bare = items.filter(v => !tagged.has(v.id));
+    if (bare.length) nodes.push({ key: 't:', name: 'Untagged', title: 'Untagged', icon: 'tag', items: bare, kids: [], total: bare.length });
     return nodes;
   }
 
@@ -2336,8 +2533,8 @@
       row.appendChild(main);
       const all = () => { const out = [], add = k => { out.push(...k.items); k.kids.forEach(add); }; add(n); return out; };
       if (selMode) row.appendChild(btn('lib-link', 'Select all', () => { all().forEach(v => selVideos.add(v.videoPath)); paintSelection(); }));
-      if (n.path && libInfo && libInfo.dirs.some(d => libUnder(n.path, d))) row.appendChild(btn('lib-link', 'Open', () => libOpenFolder(n.path), 'Open this folder, with the videos that are not in your library too'));
-      if (n.tag) row.appendChild(btn('lib-more', '⋯', e => libMenu(e.currentTarget, jellyfinItems(n.tag)), 'More'));
+      if (n.path && libInfo && libInfo.dirs.some(d => libUnder(n.path, d))) row.appendChild(btn('lib-link', 'Open', () => libOpenFolder(n.path, true), 'Open this folder, with the videos that are not in your library too'));
+      if (n.tag) row.appendChild(btn('lib-more', '⋯', e => libMenu(e.currentTarget, libTagItems(n.tag)), 'More'));
       box.append(row, inner);
       parent.appendChild(box);
 
@@ -2375,17 +2572,6 @@
     };
     nodes.forEach(n => draw(n, 0, grid));
   }
-  function buildTreeBar() {
-    const bar = el('div', 'lib-folder-bar'), seg = el('div', 'list-scope');
-    LIB_BY.forEach(([k, label]) => {
-      const b = btn('list-scope-btn' + (libBy === k ? ' on' : ''), label, () => { if (libBy === k) return; libBy = k; libSaveTree(); renderListView(); });
-      b.setAttribute('aria-pressed', String(libBy === k)); seg.appendChild(b);
-    });
-    bar.append(el('span', 'lib-folder-note', 'Group by'), seg);
-    if (libBy !== 'none') bar.append(btn('set-btn lib-add-btn', 'Fold all', () => { libNodeOpen.clear(); libNodeShown.clear(); libSaveTree(); renderListView(); }));
-    return bar;
-  }
-
   // ── The bar of an open folder ──
   function buildFolderBar() {
     const bar = el('div', 'lib-folder-bar');
@@ -2408,7 +2594,6 @@
     const left = f.videos === null ? null : Math.max(0, f.videos - f.inLib);
     if (!by && left !== 0) bar.append(btn('set-btn lib-add-btn', left === null ? 'Add all' : `Add all ${left.toLocaleString()}`, e => libAddAll(f, left, e.currentTarget), 'Add every video in this folder and its subfolders once'));
     bar.append(btn('set-btn lib-add-btn', f.author ? '@' + f.author : 'Username…', () => showUsernameDialog({ folder: f }), 'A username for everything in this folder, new videos included'));
-    bar.append(btn('set-btn lib-add-btn', '⋯', e => libFolderMenu(e.currentTarget, f), 'More'));
     const st = f.scanning ? `Reading the folder… ${(f.scanning.found || 0).toLocaleString()} videos so far` : f.scanError ? 'The folder could not be read completely' : `${f.inLib.toLocaleString()}${f.videos === null ? '' : ' of ' + f.videos.toLocaleString()} in your library`;
     bar.append(el('span', 'lib-folder-note', st));
     return bar;
@@ -2431,23 +2616,24 @@
     b.disabled = true; b.textContent = 'Adding…';
     libPost({ addFolder: f.path }).then(r => { spToast(r.error || `Added ${plural(r.added, 'video')}`); return libReload(); });
   }
-  function libFolderMenu(anchor, f) {
+  function libFolderItems(f) {
     const items = [];
     if (libInfo.dirs.includes(f.path)) items.push(['Remove this folder from the list', () => {
       if (!libConfirm('Take this folder off the list? Its videos that are in your library stay there, and no file is touched.')) return;
-      libPost({ removeDir: f.path }).then(r => { if (r.error) { spToast(r.error); return; } libFolder = null; libTree.clear(); loadLibrary(true).then(() => libGo({ src: 'mine', dir: '' })); });
+      libPost({ removeDir: f.path }).then(r => { if (r.error) { spToast(r.error); return; } libFolder = null; libTree.clear(); loadLibrary(true).then(() => libGo({ src: 'all', dir: '' })); });
     }]);
     if (libWatchedBy(f.path) === f.path) items.push(['Stop syncing and take its videos out', () => {
       if (!libConfirm('Stop keeping this folder in sync and take the videos it added out of your library? No file is touched, and their tags are kept.')) return;
       libPost({ unwatch: f.path, drop: true }).then(r => { spToast(r.error || `${plural(r.videos, 'video')} taken out of the library`); libReload(); });
     }]);
     items.push(['Count the videos again', () => { libPost({ rescan: f.path }).then(r => { if (r.error) spToast(r.error); libLoadFolder().then(() => renderListView()); }); }]);
-    libMenu(anchor, items);
+    return items;
   }
+  // items: [label, what it does]; one without the second is a heading
   function libMenu(anchor, items) {
     document.getElementById('sp-lib-menu')?.remove();
     const m = el('div'); m.id = 'sp-lib-menu';
-    items.forEach(([label, fn]) => m.appendChild(btn('lib-menu-item', label, () => { m.remove(); fn(); })));
+    items.forEach(([label, fn]) => m.appendChild(fn ? btn('lib-menu-item', label, () => { m.remove(); fn(); }) : el('div', 'lib-menu-head', label)));
     document.body.appendChild(m);
     const r = anchor.getBoundingClientRect();
     m.style.top = Math.max(6, Math.min(r.bottom + 4, window.innerHeight - m.offsetHeight - 6)) + 'px';
@@ -2497,8 +2683,8 @@
     jfPost({ remove: id }).then(r => { spToast(r.error ? jfError(r.error) : 'Library removed from Jellyfin.' + (r.kept ? ` ${plural(r.kept, 'video')} stayed in the links folder: no other copy exists.` : '')); if (done) done(); });
   }
 
-  function libSyncNow(b) {
-    b.disabled = true; b.textContent = 'Syncing…';
+  function libSyncNow() {
+    spToast('Syncing…');
     const tg = settings.tgDb ? fetch('/api/library/tg-sync', { method: 'POST' }).then(r => (r.ok ? r.json() : null)).then(st => (st && st.last) || { error: 'UNKNOWN' }).catch(() => ({ error: 'UNKNOWN' })) : null;
     Promise.all([tg, libInfo && libInfo.watch.length ? libPost({ sync: true }) : null]).then(([t, w]) => {
       const added = ((t && t.added) || 0) + ((w && w.added) || 0), removed = ((t && t.removed) || 0) + ((w && w.removed) || 0);
@@ -2510,13 +2696,13 @@
 
   // Subfolders come first in the grid, as tiles across its whole width
   let libAllSubs = '';
-  function paintSubfolders(grid, q, dirs) {
-    const list = (dirs || libFolder.dirs).filter(d => !q || d.name.toLowerCase().includes(q));
+  function paintSubfolders(grid, q) {
+    const list = libFolder.dirs.filter(d => !q || d.name.toLowerCase().includes(q));
     if (!list.length) return;
     const box = el('div', 'lib-subs');
-    const all = dirs || libAllSubs === libFolder.path || q, max = isMobilePlayer() ? 12 : 48;
+    const all = libAllSubs === libFolder.path || q, max = isMobilePlayer() ? 12 : 48;
     (all ? list : list.slice(0, max)).forEach(d => {
-      const b = btn('lib-sub', '', () => libOpenFolder(d.path), d.name);
+      const b = btn('lib-sub', '', () => libOpenFolder(d.path, true), d.name);
       b.innerHTML = libIcon('folder', 22);
       const t = el('span', 'lib-sub-text');
       const nm = el('span', 'lib-sub-name', d.name);
@@ -2587,14 +2773,28 @@
     });
   }
 
-  // ── The left column ──
-  function paintLibSidebar(side, base, shown) {
-    const scroll = side.scrollTop, typing = document.activeElement && document.activeElement.classList.contains('lib-side-find');
+  // ── The left column: only places. Pinned ones first, then the sources, the folder tree and the (folded) tags ──
+  // what can be done with a tag, for its ⋯ menu
+  function libTagItems(g) {
+    const key = 't:' + g.id, again = () => { if (listTabKind === 'library') renderListView(); };
+    return [[libPins().includes(key) ? 'Unpin' : 'Pin to the top', () => { libTogglePin(key); again(); }],
+      ['Rename…', () => { const name = (window.prompt('New name of the tag', g.name) || '').trim().slice(0, 40), cur = groups.find(x => x.id === g.id); if (name && cur) { cur.name = name; saveGroups(); again(); } }],
+      ...jellyfinItems(g),
+      ['Delete…', () => {
+        if (!libConfirm(`Delete the tag “${g.name}”? Its ${plural(g.videoIds.length, 'video')} stay, they only lose the tag.`)) return;
+        groups = groups.filter(x => x.id !== g.id); saveGroups();
+        libGroupIds.delete(g.id); activeGroupIds.delete(g.id);
+        if (libPins().includes(key)) libTogglePin(key);
+        again();
+      }]];
+  }
+  function paintLibSidebar(side) {
+    const scroll = side.scrollTop, typing = document.activeElement && document.activeElement.classList.contains('lib-tag-find');
     side.innerHTML = '';
     const row = (o) => {
       const it = el('div', 'stars-group-item lib-side-row' + (o.active ? ' active' : '') + (o.dim ? ' dim' : ''));
       it.tabIndex = 0; it.setAttribute('role', 'button');
-      if (o.active) it.setAttribute('aria-current', 'true');
+      if (o.active) it.setAttribute('aria-current', 'page');
       if (o.icon) it.innerHTML = libIcon(o.icon);
       const nm = el('span', 'stars-group-name', o.label); nm.title = o.title || o.label;
       it.appendChild(nm);
@@ -2605,29 +2805,55 @@
       side.appendChild(it);
       return it;
     };
-    const head = (text, extra) => { const h = el('div', 'lib-side-head'); h.appendChild(el('span', '', text)); if (extra) h.appendChild(extra); side.appendChild(h); };
+    const head = (text, extra) => { const h = el('div', 'lib-side-head'); h.appendChild(typeof text === 'string' ? el('span', '', text) : text); if (extra) h.appendChild(extra); side.appendChild(h); return h; };
 
-    // sources
+    const all = libAllItems(), ids = libAllMemo.ids;
+    const cnt = g => { if (!_dbCache && !_dbFailed) return null; let c = 0; for (const id of new Set(g.videoIds)) if (ids.has(id)) c++; return c; };
+    const dirs = (libInfo && libInfo.dirs) || [];
+    const pins = libPins().map(k => (k[0] === 'd' ? (!libInfo || dirs.some(d => libUnder(k.slice(2), d)) ? { key: k, dir: k.slice(2) } : null) : { key: k, tag: groups.find(g => g.id === k.slice(2)) })).filter(x => x && (x.dir || x.tag));
+    const here = libPinHere(), onPin = pins.some(x => x.key === here) ? here : null, tagHere = libTagHere();
+
+    // a tag as a place: All videos with that one tag. Videos can be dropped on it
+    const tagRow = (g, active, icon) => {
+      const n = cnt(g);
+      const it = row({ label: g.name, icon, count: n, active, dim: !active && n === 0, title: g.name + ' (drop videos here to tag them)', go: () => libOpenTag(g.id) });
+      const more = btn('lib-tag-more', '⋯', e => { e.stopPropagation(); libMenu(e.currentTarget, libTagItems(g)); }, 'More');
+      more.setAttribute('aria-label', 'More for ' + g.name);
+      it.appendChild(more);
+      it.addEventListener('dragover', e => { if (libDrag) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; it.classList.add('drop'); } });
+      it.addEventListener('dragleave', () => it.classList.remove('drop'));
+      it.addEventListener('drop', e => {
+        if (!libDrag) return;
+        e.preventDefault(); it.classList.remove('drop');
+        const dropped = libDrag; libDrag = null;
+        libTag(dropped, g.id, true).then(() => spToast(`${plural(dropped.length, 'video')} tagged ${g.name}`));
+      });
+    };
+
+    const jump = btn('lib-goto', 'Go to…', () => showGoTo(), 'Find a folder, tag or username');
+    if (!isMobilePlayer()) jump.appendChild(el('span', 'lib-goto-key', ON_MAC ? '⌘K' : 'Ctrl K'));
+    side.appendChild(jump);
+
+    if (pins.length) {
+      head('Pinned');
+      pins.forEach(x => { if (x.tag) tagRow(x.tag, onPin === x.key, 'tag'); else row({ label: libBaseName(x.dir), title: x.dir, icon: 'folder', active: onPin === x.key, go: () => libOpenFolder(x.dir) }); });
+    }
+
     const mine = (libItems || []).filter(v => !isHidden(v.id));
-    const n = { mine: mine.length, tg: mine.filter(v => v.from === 'tg').length, gen: mine.filter(v => v.from === 'gen').length };
-    const nOf = k => (_dbCache ? collectionItems(k, 'all').length : null);
-    const likes = nOf('likes'), favs = nOf('bookmarked');
-    head('Sources');
-    const src = (k, count) => row({ label: LIB_SOURCES[k], icon: k, count, active: libView.src === k, go: () => libGo({ src: k, dir: '' }) });
-    src('mine', n.mine);
-    if (settings.tgDb || n.tg) src('tg', n.tg);
-    if (n.gen) src('gen', n.gen);
-    src('likes', likes); src('bookmarked', favs);
-    src('all', null);
-    row({ label: 'Browse folders', icon: 'folder', active: libView.src === 'dirs', go: () => libGo({ src: 'dirs', dir: '' }) });
+    const nOf = k => (_dbCache ? collectionItems(k, 'all').length : null), tg = mine.filter(v => v.from === 'tg').length, gen = mine.filter(v => v.from === 'gen').length;
+    head('Places');
+    const src = (k, count) => row({ label: LIB_SOURCES[k], icon: k, count, active: libView.src === k && !onPin && !(tagHere && libTagsOpen), go: () => libGo({ src: k, dir: '' }) });
+    src('all', _dbCache || _dbFailed ? all.length : null);
+    src('likes', nOf('likes')); src('bookmarked', nOf('bookmarked'));
+    if (settings.tgDb || tg) src('tg', tg);
+    if (gen) src('gen', gen);
 
     // folders, as a tree
     head('Folders', btn('lib-side-add', '+ Add', () => showLibraryFolderPicker(), 'Choose a folder of the server'));
-    const dirs = (libInfo && libInfo.dirs) || [];
     const names = dirs.map(libBaseName);
     const branch = (d, name, depth, count) => {
       const kids = libTree.get(d), open = libOpen.has(d);
-      const it = row({ label: name, title: d, icon: 'folder', count, active: libView.src === 'dir' && libView.dir === d, synced: !!libWatchedBy(d), go: () => { libOpen.add(d); libOpenFolder(d); } });
+      const it = row({ label: name, title: d, icon: 'folder', count, active: libView.src === 'dir' && libView.dir === d && !onPin, synced: !!libWatchedBy(d), go: () => { libOpen.add(d); libOpenFolder(d); } });
       it.style.paddingLeft = 6 + depth * 14 + 'px';
       const tw = btn('lib-twist', kids && !kids.length ? '' : open ? '▾' : '▸', e => { e.stopPropagation(); if (open) { libOpen.delete(d); libPaintSide && libPaintSide(); } else { libOpen.add(d); libFetchTree(d); } });
       tw.setAttribute('aria-label', (open ? 'Fold ' : 'Unfold ') + name);
@@ -2645,63 +2871,27 @@
       side.appendChild(m);
     }
 
-    // filters
-    head('Filters');
-    const find = el('input', 'lib-side-find'); find.type = 'search'; find.placeholder = 'Find a tag or username'; find.value = libFilterText; find.setAttribute('aria-label', find.placeholder);
-    find.addEventListener('input', () => { libFilterText = find.value; paintLibSidebar(side, base, shown); });
-    side.appendChild(find);
-    const f = libFilterText.trim().toLowerCase().replace(/^@/, '');
-    const rerun = () => { libPanelOpen = false; renderListView(); };
-    const ids = new Set(shown.map(v => v.id));
-    const cnt = list => { let c = 0; for (const id of list) if (ids.has(id)) c++; return c; };
-    if (!f) {
-      row({ label: '★ Starred', count: shown.filter(v => stars[v.id]).length, active: libStarred, go: () => { libStarred = !libStarred; rerun(); } });
-      const any = new Set(groups.flatMap(g => g.videoIds));
-      row({ label: 'Untagged', count: base.filter(v => !any.has(v.id)).length, active: libUntagged, go: () => { libUntagged = !libUntagged; if (libUntagged) libGroupIds.clear(); rerun(); } });
-      row({ label: 'No username', count: base.filter(v => !v.authorName).length, active: libNoUser, go: () => { libNoUser = !libNoUser; if (libNoUser) libUser = null; rerun(); } });
-      const nums = numFilterList().filter(k => libLvl.has(k) || base.some(v => levels[v.id] === k));
-      if (nums.length) {
-        const lg = el('div'); lg.id = 'lib-lvl-grid';
-        nums.forEach(k => lg.appendChild(btn('stars-lvl-btn' + (libLvl.has(k) ? ' active' : ''), String(k), () => { if (!libLvl.delete(k)) libLvl.add(k); rerun(); }, numName() + ' ' + k)));
-        side.appendChild(lg);
+    // tags: folded until wanted; it opens by itself when videos are dragged over it
+    const openTags = on => { libTagsOpen = on; try { localStorage.setItem('sp_lib_tags', on ? '1' : '0'); } catch (_) {} paintLibSidebar(side); };
+    const fold = btn('lib-side-fold', (libTagsOpen ? '▾ ' : '▸ ') + 'Tags', () => openTags(!libTagsOpen));
+    fold.setAttribute('aria-expanded', String(libTagsOpen));
+    fold.appendChild(el('span', 'stars-group-count', groups.length.toLocaleString()));
+    const th = head(fold, btn('lib-side-add', '+ New', () => { const name = window.prompt('Name of the new tag'); if (name && name.trim()) { libMakeTag(name); openTags(true); } }, 'Make a new tag'));
+    th.addEventListener('dragenter', () => { if (libDrag && !libTagsOpen) openTags(true); });
+    if (libTagsOpen) {
+      if (groups.length > 12) {
+        const find = el('input', 'lib-side-find lib-tag-find'); find.type = 'search'; find.placeholder = 'Find a tag'; find.value = libTagText; find.setAttribute('aria-label', 'Find a tag');
+        find.addEventListener('input', () => { libTagText = find.value; paintLibSidebar(side); });
+        side.appendChild(find);
       }
-    }
-    // tags: the ones that lead somewhere first; the rest of your tags are one click away
-    head('Tags', btn('lib-side-add', '+ New', () => { const name = window.prompt('Name of the new tag'); if (name && name.trim()) { libMakeTag(name); libAllTags = true; libPaintSide && libPaintSide(); } }, 'Make a new tag'));
-    const tags = groups.filter(g => !f || g.name.toLowerCase().includes(f)).map(g => ({ g, n: cnt(g.videoIds) }))
-      .sort((a, b) => (libGroupIds.has(b.g.id) - libGroupIds.has(a.g.id)) || ((b.n > 0) - (a.n > 0)) || (groupSortOrder === 'count' ? b.n - a.n : 0) || a.g.name.localeCompare(b.g.name));
-    const show = f || libAllTags ? tags : tags.filter(t => t.n || libGroupIds.has(t.g.id));
-    show.forEach(({ g, n: c }) => {
-      const on = libGroupIds.has(g.id);
-      const it = row({ label: g.name, count: c, active: on, dim: !on && !c, title: g.name + ' (drop videos here to tag them)', go: () => { if (on) libGroupIds.delete(g.id); else { libGroupIds.add(g.id); libUntagged = false; } rerun(); } });
-      const more = btn('lib-tag-more', '⋯', e => { e.stopPropagation(); libMenu(e.currentTarget, jellyfinItems(g)); }, 'More');
-      more.setAttribute('aria-label', 'More for ' + g.name);
-      it.appendChild(more);
-      it.addEventListener('dragover', e => { if (libDrag) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; it.classList.add('drop'); } });
-      it.addEventListener('dragleave', () => it.classList.remove('drop'));
-      it.addEventListener('drop', e => {
-        if (!libDrag) return;
-        e.preventDefault(); it.classList.remove('drop');
-        const dropped = libDrag; libDrag = null;
-        libTag(dropped, g.id, true).then(() => spToast(`${plural(dropped.length, 'video')} tagged ${g.name}`));
-      });
-    });
-    if (!show.length) side.appendChild(el('div', 'lib-side-note', f ? 'No tag by that name.' : groups.length ? 'None of these videos has a tag yet.' : 'No tags yet.'));
-    if (!f && tags.length > tags.filter(t => t.n || libGroupIds.has(t.g.id)).length) side.appendChild(btn('lib-link pad', libAllTags ? 'Hide unused tags' : `Show all ${tags.length} tags`, () => { libAllTags = !libAllTags; paintLibSidebar(side, base, shown); }));
-
-    // usernames
-    const um = new Map();
-    shown.forEach(v => { if (!v.authorName) return; const k = v.authorName.toLowerCase(), e = um.get(k); if (e) e.n++; else um.set(k, { name: v.authorName, n: 1 }); });
-    if (libUser && !um.has(libUser)) um.set(libUser, { name: (libUsers().get(libUser) || {}).name || libUser, n: 0 });
-    let users = [...um.entries()].filter(([k]) => !f || k.includes(f)).sort((a, b) => ((b[0] === libUser) - (a[0] === libUser)) || b[1].n - a[1].n || a[0].localeCompare(b[0]));
-    if (users.length) {
-      head('Usernames');
-      const cap = f ? 60 : libAllUsers ? 300 : 12, more = users.length - cap;
-      users.slice(0, cap).forEach(([k, u]) => row({ label: '@' + u.name, count: u.n, active: libUser === k, go: () => { libUser = libUser === k ? null : k; libNoUser = false; rerun(); } }));
-      if (more > 0) side.appendChild(libAllUsers || f ? el('div', 'lib-side-note', `${more.toLocaleString()} more: use the search above`) : btn('lib-link pad', `Show more (${more.toLocaleString()})`, () => { libAllUsers = true; paintLibSidebar(side, base, shown); }));
+      const f = groups.length > 12 ? libTagText.trim().toLowerCase() : '';
+      const list = groups.filter(g => !f || g.name.toLowerCase().includes(f)).sort((a, b) => (groupSortOrder === 'count' ? b.videoIds.length - a.videoIds.length : 0) || a.name.localeCompare(b.name));
+      list.forEach(g => tagRow(g, tagHere === g.id && !onPin));
+      if (!list.length) side.appendChild(el('div', 'lib-side-note', f ? 'No tag by that name.' : 'No tags yet.'));
     }
     side.scrollTop = scroll;
-    if (typing) { const i = side.querySelector('.lib-side-find'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+    const i = typing && side.querySelector('.lib-tag-find');
+    if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
   }
   const libTreeBusy = new Set();
   function libFetchTree(d) {
@@ -2928,6 +3118,7 @@
       try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
       if (typeof syncAuthorTabs === 'function') syncAuthorTabs();
       syncDebugBanner();
+      if (listTabKind === 'library' && libPaintSide) libPaintSide();      // the pins
       if (settingsTabActive) renderSettingsView();
     }).catch(() => {});
   })();
@@ -10172,8 +10363,6 @@ render();
 
       /* ── Library ── */
       .lib-ico { flex-shrink: 0; opacity: .75; }
-      .lib-header .lib-head-row { display: flex; align-items: baseline; gap: 10px; flex: 1 1 100%; min-width: 0; }
-      .lib-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .lib-path { display: flex; align-items: center; gap: 4px; margin: 10px 18px 0; padding: 4px 6px; background: rgba(0,0,0,.22); border: 1px solid #3c3c3c; border-radius: 9px; flex-shrink: 0; min-width: 0; }
       .lib-path-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 30px; background: none; border: none; color: #ccc; border-radius: 6px; cursor: pointer; flex-shrink: 0; }
       .lib-path-btn:hover:not(:disabled) { background: rgba(255,255,255,.14); color: #fff; }
@@ -10184,10 +10373,34 @@ render();
       .lib-crumb-btn { background: none; border: none; color: #8ab4f8; font: inherit; padding: 0 2px; cursor: pointer; }
       .lib-crumb-btn:hover { text-decoration: underline; }
       .lib-crumb-sep { color: #777; margin: 0 5px; }
-      .lib-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+      .lib-left { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+      .lib-actions { display: flex; flex-wrap: nowrap; gap: 8px; }
+      #list-view-header.lib-header { padding-top: 10px; }
+      .lib-filter-btn { display: inline-flex; align-items: center; gap: 6px; }
+      .lib-filter-btn[aria-expanded="true"] { background: rgba(255,255,255,.24); }
+      .lib-pin { width: auto; padding: 0 10px; font-size: 12px; }
+      .lib-pin.on { color: #8ab4f8; }
+      .lib-filter { flex-shrink: 0; max-height: 42vh; overflow-y: auto; margin: 10px 18px 0; padding: 4px 12px 12px; background: rgba(0,0,0,.22); border: 1px solid #3c3c3c; border-radius: 9px; }
+      .lib-filter .lib-side-find { display: block; margin: 8px 0 0; width: 220px; max-width: 100%; box-sizing: border-box; }
+      .lib-filter-head { font-size: 12px; color: #999; margin: 9px 0 5px; }
+      .lib-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+      .lib-opt { background: rgba(255,255,255,.08); border: 1px solid #444; color: #ddd; border-radius: 12px; font-size: 12px; padding: 3px 10px; cursor: pointer; }
+      .lib-opt:hover { background: rgba(255,255,255,.18); }
+      .lib-opt.on { background: #24506a; border-color: #4fc3f7; color: #fff; }
+      .lib-opt.dim { opacity: .5; }
+      .lib-opt-n { margin-left: 6px; color: #aaa; font-size: 11px; }
+      .lib-goto { display: flex; align-items: center; justify-content: space-between; margin: 4px 12px 2px; padding: 6px 10px; background: #2a2a2a; border: 1px solid #444; border-radius: 6px; color: #aaa; font-size: 13px; cursor: pointer; flex-shrink: 0; }
+      .lib-goto:hover { border-color: #777; color: #ddd; }
+      .lib-goto-key { font-size: 11px; color: #888; }
+      .lib-side-fold { background: none; border: none; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; padding: 0; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+      .lib-side-fold:hover { color: #ccc; }
+      .lib-row.at { background: rgba(255,255,255,.2); }
+      .lib-row .lib-tag-n { max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .lib-menu-head { color: #999; font-size: 11px; padding: 8px 10px 2px; border-top: 1px solid #3f3f3f; margin-top: 4px; }
       .lib-add-btn { padding: 4px 11px; font-size: 12px; border-radius: 12px; }
       .lib-add-btn.on { background: #4fc3f7; border-color: #4fc3f7; color: #000; }
-      .lib-folder-bar, .lib-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 18px 0; flex-shrink: 0; }
+      .lib-chips { display: contents; }
+      .lib-folder-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 18px 0; flex-shrink: 0; }
       .lib-folder-note { font-size: 12px; color: #999; }
       .lib-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #ccc; cursor: pointer; }
       .lib-warn { margin: 8px 18px 0; padding: 7px 12px; background: #4a3512; color: #f3d9a4; border-radius: 6px; font-size: 13px; }
@@ -10400,7 +10613,7 @@ render();
       .overlay-lvl-btn { font-size:11px; font-weight:700; letter-spacing:.5px; }
 
       /* ── Stars sidebar lvl numbered filter ── */
-      #stars-lvl-grid, #lib-lvl-grid {
+      #stars-lvl-grid {
         display:grid; grid-template-columns:repeat(4,1fr); gap:4px;
         padding:2px 6px 8px;
       }
@@ -11010,15 +11223,18 @@ render();
         #list-view-header .grid-controls { order: 5; flex: 0 0 100%; }
         #list-grid { grid-template-columns: repeat(2, 1fr); gap: 8px; padding: 8px; }
         #list-grid.follow-grid { grid-template-columns: repeat(2, 1fr); }
-        .lib-header .lib-head-row { flex: 1 1 0; }
-        #list-view-header .lib-actions { order: 3; flex: 0 0 100%; }
-        .lib-folder-bar, .lib-chips { padding: 8px 10px 0; }
+        .lib-header .lib-path { order: 0; flex: 1 1 0; margin: 0; }
+        #list-view-header .lib-left { order: 3; flex: 1 1 0; }
+        #list-view-header .lib-actions { order: 3; }
+        .lib-folder-bar { padding: 8px 10px 0; }
+        .lib-filter { margin: 8px 10px 0; }
+        .lib-opt { padding: 7px 12px; font-size: 13px; }
+        .lib-goto { padding: 11px 12px; }
         .lib-warn { margin: 8px 10px 0; }
         .lib-side-row { padding-top: 10px; padding-bottom: 10px; }
         .lib-twist { width: 30px; font-size: 14px; }
         .lib-side-find, .lib-modal .set-input { font-size: 16px; }
         .lib-subs { grid-template-columns: 1fr 1fr; }
-        .lib-path { margin: 8px 10px 0; }
         .lib-path-btn { width: 38px; height: 38px; }
         .lib-node-row { margin-left: calc(var(--depth, 0) * 12px); }
         .lib-node-main { padding: 12px 8px; }

@@ -116,6 +116,8 @@ function cleanSettings(input) {
   }
   if (Number.isInteger(s.tgSyncMin) && s.tgSyncMin >= 1 && s.tgSyncMin <= 1440) out.tgSyncMin = s.tgSyncMin;     // minutes between checks for new pins
   if (Number.isInteger(s.libScanMin) && s.libScanMin >= 1 && s.libScanMin <= 1440) out.libScanMin = s.libScanMin;
+  // Pinned in the Library's left column: 'd:<folder>' or 't:<tag id>'
+  if (Array.isArray(s.libPins)) out.libPins = [...new Set(s.libPins.filter(x => typeof x === 'string' && x.length <= 1000 && !x.includes('\0') && /^(d:\/|t:.)/.test(x)))].slice(0, 60);
   // The For You scout (another program) reads these from settings.json: off unless scoutEnabled is true
   if (typeof s.scoutEnabled === 'boolean') out.scoutEnabled = s.scoutEnabled;
   if (Number.isInteger(s.scoutDaily) && s.scoutDaily >= 0 && s.scoutDaily <= 1000) out.scoutDaily = s.scoutDaily;     // videos it may look at per day
